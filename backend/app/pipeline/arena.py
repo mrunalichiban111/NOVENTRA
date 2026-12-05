@@ -34,8 +34,14 @@ from app import config
 from app.agents import personas as agent
 from app.agents.premortem import RunLLM
 from app.deploy import service
-from app.deploy.render import render_site
-from app.deploy.site_model import site_links
+from app.deploy.render import (
+    ReleaseConfigError,
+    pinned_render,
+    price_source,
+    release_price,
+    render_site,
+)
+from app.deploy.site_model import canonical_price, site_links
 from app.deploy.visible_text import extract_visible_text, page_text
 from app.finance.scoring import RUBRIC_VERSION, demand_score, display_score
 from app.llm.base import BudgetExceeded, ConfigError, LLMError
@@ -336,6 +342,25 @@ def run_panel_job(
                 s.commit()
                 return
             business = s.get(Business, panel.business_id)
+            live = service.deployed_version(s, panel.business_id)
+            try:  # site-3: describe the price the live page shows (its pin), not the live row
+                panel_price = release_price(
+                    live.manifest_json if live else None, business.price_guess
+                )
+            except ReleaseConfigError:
+                panel.status = "failed"
+                panel.error = "The live release's recorded settings are invalid."
+                panel.locked_by = panel.locked_until = None
+                s.commit()
+                return
+            panel_context = {  # recorded in the audit event: what this panel was generated from
+                "panel_price": canonical_price(panel_price),
+                "price_source": price_source(live.manifest_json if live else None),
+                "live_version": live.version if live else None,
+                "template_version": (
+                    (live.manifest_json or {}).get("template_version") if live else None
+                ),
+            }
             panel.status = "generating"
             panel.generation_run_id = run_id
             panel.generation_attempt += 1
@@ -346,7 +371,9 @@ def run_panel_job(
             s.refresh(business)
             s.expunge(business)
         try:
-            personas, model = agent.generate_panel(business, run_id=run_id, run_llm=run_llm)
+            personas, model = agent.generate_panel(
+                business, run_id=run_id, run_llm=run_llm, price_guess=panel_price
+            )
         except Exception as exc:
             logger.warning("panel %s generation failed: %s", panel_id, exc)
             with factory() as s:
@@ -372,7 +399,8 @@ def run_panel_job(
             panel.locked_by = panel.locked_until = None
             _audit(s, panel.business_id, worker_id, "personas.generated",
                    f"Simulated panel of {len(personas)} personas generated",
-                   key=f"{panel.business_id}:personas:{panel.id}:ready", run_id=run_id)  # fmt: skip
+                   key=f"{panel.business_id}:personas:{panel.id}:ready", run_id=run_id,
+                   **panel_context)  # fmt: skip
             s.commit()
     finally:
         current_run_id.reset(token)
@@ -388,9 +416,11 @@ def release_html(session: Session, business: Business, sv: SiteVersion) -> str:
         claim = service.load_claim(session, business)
         content = WebsiteContent.model_validate(sv.content_json)
         links = site_links(config.WAITLIST_POST_URL, config.ABUSE_REPORT_EMAIL)
+        template_version, render_config = pinned_render(sv.manifest_json)  # the release's own
         site = render_site(
             content, business_name=claim.name, host=claim.host,
             price_guess=business.price_guess, links=links,
+            template_version=template_version, render_config=render_config,
         )  # fmt: skip
     except Exception as exc:
         raise ReleaseUnavailable(f"Release v{sv.version} could not be rendered: {exc}") from exc

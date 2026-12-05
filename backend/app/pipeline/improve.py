@@ -31,8 +31,7 @@ from app.agents import improvement as rewrite_agent
 from app.agents.premortem import RunLLM
 from app.deploy import service
 from app.deploy.providers import DeployProvider
-from app.deploy.render import render_site
-from app.deploy.site_model import TEMPLATE_VERSION, content_hash
+from app.deploy.render import ReleaseConfigError, inherited_render, release_price, render_site
 from app.deploy.visible_text import extract_visible_text
 from app.finance.scoring import ComparableKey, comparable
 from app.llm.schemas import WebsiteContent
@@ -469,7 +468,12 @@ def generate_proposal(
         (qtext[qid], a["value"] if a["status"] == "answered" else "not decided")
         for qid, a in (attempt.answers_json or {}).items()
     ]
-    pricing_visible = business.price_guess is not None
+    try:  # site-3: the price the live page shows is its PINNED price, never the Business row
+        price = release_price(live.manifest_json, business.price_guess)
+    except ReleaseConfigError as exc:
+        session.rollback()
+        raise ProposalNotReady(f"The live release's recorded settings are invalid: {exc}") from None
+    pricing_visible = price is not None
     original = session.get(PersonaEvaluation, attempt.original_evaluation_id)
     prompt = rewrite_agent.rewrite_prompt(
         editable_fields(content, pricing_visible),
@@ -477,9 +481,7 @@ def generate_proposal(
         answers,
         evidence=rewrite_agent.panel_evidence(original),
     )
-    facts = " ".join(a for _, a in answers) + (
-        f" {business.price_guess}" if business.price_guess is not None else ""
-    )
+    facts = " ".join(a for _, a in answers) + (f" {price}" if price is not None else "")
     attempt_id = attempt.id
     session.commit()  # release the lock during the model call
     run_id = f"rewrite-{uuid.uuid4().hex[:12]}"
@@ -733,9 +735,15 @@ def build_draft(session: Session, attempt: ImprovementAttempt, deps: Deps, worke
     new_content = apply_items(live.content_json, approved)
     claim = service.load_claim(session, business)
     ctx = deps.context()
+    # The draft keeps the live release's template version and pinned settings (never migrates);
+    # a live release with a damaged manifest raises here, before anything is published or stored.
+    template_version, render_config = inherited_render(
+        live.manifest_json, ctx.links, has_parent=True
+    )
     site = render_site(
         new_content, business_name=claim.name, host=claim.host,
         price_guess=business.price_guess, links=ctx.links,
+        template_version=template_version, render_config=render_config,
     )  # fmt: skip
     hidden = invisible_items(site.files["index.html"].decode("utf-8"), approved)
     if hidden:  # never evaluate a draft whose approved edits a visitor cannot see
@@ -754,11 +762,11 @@ def build_draft(session: Session, attempt: ImprovementAttempt, deps: Deps, worke
         business_id=business.id,
         version=next_version,
         content_json=new_content.model_dump(mode="json"),
-        content_hash=content_hash(new_content),
+        content_hash=site.content_hash,
         status=V.BUILT,
         parent_version=live.version,
         host=claim.host,
-        template_version=TEMPLATE_VERSION,
+        template_version=site.manifest["template_version"],
         artifact_hash=site.artifact_hash,
         manifest_json=site.manifest,
         path=f"{claim.host}/releases/v{next_version}",

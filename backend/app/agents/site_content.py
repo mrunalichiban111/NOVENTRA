@@ -10,6 +10,7 @@ the name, the host, links, prices or markup. Python applies the founder's price 
 """
 
 from pathlib import Path
+from typing import Any
 
 from app import config
 from app.agents.premortem import RunLLM
@@ -18,6 +19,7 @@ from app.llm.schemas import WebsiteContent
 from app.llm.structured import is_mock, run_structured
 from app.models import Business
 
+_BUSINESS_PRICE: Any = object()  # sentinel: "use the Business row's price" (legacy behaviour)
 TASK = "website_content"
 FIXTURE = "content.json"
 
@@ -26,7 +28,12 @@ class SiteInputMissing(ValueError):
     """The business lacks a fact the site cannot be generated without."""
 
 
-def content_prompt(business: Business, business_name: str) -> str:
+def content_prompt(
+    business: Business, business_name: str, price_guess: Any = _BUSINESS_PRICE
+) -> str:
+    """`price_guess` lets the caller state the exact price it will record as a pin (site-3), so
+    the copy and the pin are generated from the same value; default: the Business row's."""
+    price = business.price_guess if price_guess is _BUSINESS_PRICE else price_guess
     pm = business.premortem_json or {}
     target = pm.get("target_customer") or business.target_customer
     lines = [
@@ -35,7 +42,7 @@ def content_prompt(business: Business, business_name: str) -> str:
         f"Target customer: {target or 'not stated'}",
         (
             "Founder's price: stated (the system will show it)"
-            if business.price_guess is not None
+            if price is not None
             else "Founder's price: not stated (the page will say pricing comes before launch)"
         ),
         f"Idea: {business.idea_text}",
@@ -59,6 +66,7 @@ def generate_site_content(
     business_name: str,
     run_id: str,
     run_llm: RunLLM = run_structured,
+    price_guess: Any = _BUSINESS_PRICE,
 ) -> WebsiteContent:
     """One model call (with run_structured's repair retries). Returns validated content."""
     if not business_name or not business_name.strip():
@@ -68,7 +76,7 @@ def generate_site_content(
     result = run_llm(
         TASK,
         WebsiteContent,
-        content_prompt(business, business_name.strip()),
+        content_prompt(business, business_name.strip(), price_guess),
         business_id=business.id,
         run_id=run_id,
         fixture_scenario=_scenario(business),

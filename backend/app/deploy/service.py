@@ -38,8 +38,28 @@ from app.agents.site_content import generate_site_content
 from app.deploy.health import acceptable_for_live
 from app.deploy.hosts import HostError, validate_host
 from app.deploy.providers import DeployProvider, DeploySettings, get_provider
-from app.deploy.render import RenderedSite, render_site
-from app.deploy.site_model import TEMPLATE_VERSION, SiteLinks, content_hash
+from app.deploy.render import (
+    ReleaseConfigError,
+    RenderedSite,
+    inherited_render,
+    release_price,
+    render_site,
+    require_pinned,
+)
+from app.deploy.site_model import (
+    CURRENT_TEMPLATE_VERSION,
+    TEMPLATE_V2,
+    TEMPLATE_V3,
+    TEMPLATE_V4,
+    TEMPLATE_VERSION,
+    SiteConfigError,
+    SiteLinks,
+    canonical_price,
+    content_hash,
+    default_render_config,
+    parse_pinned_price,
+)
+from app.deploy.visual import classify_direction, layout_for
 from app.llm.schemas import WebsiteContent
 from app.models import (
     SITE_OPEN_STATUSES,
@@ -217,12 +237,18 @@ def _start_generation(
                 select(func.max(SiteVersion.version)).where(SiteVersion.business_id == locked.id)
             )
             parent = deployed_version(session, locked.id)
+            # Only a parentless build starts on the current template; a child keeps its parent's.
+            stamp = CURRENT_TEMPLATE_VERSION
+            if parent is not None:
+                stamp = (parent.manifest_json or {}).get(
+                    "template_version"
+                ) or CURRENT_TEMPLATE_VERSION
             row = SiteVersion(
                 business_id=locked.id,
                 version=(last or 0) + 1,
                 status=V.GENERATING,
                 host=claim.host,
-                template_version=TEMPLATE_VERSION,
+                template_version=stamp,
                 parent_version=parent.version if parent else None,
                 generation_run_id=run_id,
                 generation_attempt=1,
@@ -272,6 +298,58 @@ def _start_generation(
     return checkpoint(session, business.id, S.DEPLOYING, apply)
 
 
+def _generation_price(session: Session, business: Business, version_id: uuid.UUID) -> Any:
+    """The price the content prompt is built from: a declared site-3 parent's pinned price, else
+    the Business row's (the build will then pin exactly what was used). Fails closed on a
+    declared parent that is missing or has invalid pins."""
+    row = _row(session, version_id)
+    if row.parent_version is None:
+        return business.price_guess
+    parent = session.scalar(
+        select(SiteVersion).where(
+            SiteVersion.business_id == business.id, SiteVersion.version == row.parent_version
+        )
+    )
+    if parent is None:
+        raise DeployInputError(
+            f"Site v{row.version} declares parent v{row.parent_version}, which does not exist."
+        )
+    try:
+        return release_price(parent.manifest_json, business.price_guess)
+    except ReleaseConfigError as exc:
+        raise DeployInputError(f"parent release: {exc}") from None
+
+
+def _generation_pins(session: Session, business: Business, sv: SiteVersion) -> dict[str, Any]:
+    """The pins recorded when this version's content was generated: business_name and
+    price_guess (site-3) plus visual_direction and hero_layout (site-4), exactly that key set.
+    A version without a valid record cannot be built: there is no fallback to live data and
+    nothing is re-derived (the direction is never re-classified)."""
+    event = session.scalar(
+        select(AuditLog).where(
+            AuditLog.idempotency_key == f"{business.id}:site:v{sv.version}:content"
+        )
+    )
+    pins = (event.details or {}).get("render_pins") if event is not None else None
+    keys = {"business_name", "price_guess"}
+    if sv.template_version == TEMPLATE_V4:
+        keys |= {"visual_direction", "hero_layout"}
+    if (
+        not isinstance(pins, dict)
+        or set(pins) != keys
+        or not isinstance(pins["business_name"], str)
+    ):
+        raise DeployInputError(
+            f"Site v{sv.version} has no recorded generation-time pins; it cannot be "
+            "built from today's business data."
+        )
+    try:
+        parse_pinned_price(pins["price_guess"])
+    except SiteConfigError as exc:
+        raise DeployInputError(f"Site v{sv.version} has an invalid recorded price: {exc}") from None
+    return dict(pins)
+
+
 def _generate(
     session: Session,
     business: Business,
@@ -281,8 +359,13 @@ def _generate(
     run_id: str,
 ) -> None:
     try:
+        price = _generation_price(session, business, version_id)  # the ONE price this run uses
         content = generate_site_content(
-            business, business_name=claim.name, run_id=run_id, run_llm=ctx.run_llm
+            business,
+            business_name=claim.name,
+            run_id=run_id,
+            run_llm=ctx.run_llm,
+            price_guess=price,
         )
     except (status.StaleState, status.LeaseLost):
         raise
@@ -308,7 +391,13 @@ def _generate(
         if row.status != V.GENERATING or row.generation_run_id != run_id:
             raise status.StaleState(f"site v{row.version} is no longer ours to fill")
         row.content_json = content.model_dump(mode="json")
-        row.content_hash = content_hash(content)
+        pins: dict[str, Any] = {"business_name": claim.name, "price_guess": canonical_price(price)}
+        if row.template_version == TEMPLATE_V4 and row.parent_version is None:
+            # Classified exactly once, here, from the founder's own words; every later build,
+            # retry, Arena re-render and draft reads these pins instead.
+            direction = classify_direction(business.idea_text, business.target_customer)
+            pins |= {"visual_direction": direction, "hero_layout": layout_for(direction)}
+        row.content_hash = content_hash(content, row.template_version or CURRENT_TEMPLATE_VERSION)
         row.status = V.DRAFT
         row.error = None
         _audit(
@@ -319,6 +408,9 @@ def _generate(
             f"{locked.id}:site:v{row.version}:content",
             row.version,
             content_hash=row.content_hash,
+            # What this copy was generated from. A site-3 build pins exactly these values, even
+            # if the Business row changes before (or long after) the build, e.g. on a retry.
+            render_pins=pins,
         )
 
     checkpoint(session, business.id, S.DEPLOYING, store)
@@ -327,21 +419,113 @@ def _generate(
 # --- step 2: build -------------------------------------------------------------------------
 
 
-def _render(sv: SiteVersion, business: Business, claim: Claim, ctx: DeployContext) -> RenderedSite:
+def _render(
+    sv: SiteVersion,
+    business: Business,
+    claim: Claim,
+    ctx: DeployContext,
+    parent_manifest: dict | None = None,
+    *,
+    has_parent: bool = False,
+    generation_pins: dict[str, Any] | None = None,
+) -> RenderedSite:
+    """Render a version, keyed on its persisted lifecycle status.
+
+    `draft` is the only unbuilt state (artifact_hash/manifest_json are written together with
+    status `built`, in one transaction, and never cleared). A draft with a declared parent
+    (`has_parent`) inherits that parent's template and pins, strictly. A parentless draft renders
+    with the template version recorded on its own row: `site-1`/`site-2` keep their legacy
+    behaviour, `site-3` pins the name and price recorded at generation (`generation_pins`),
+    never today's Business row. Any other content-bearing status is a BUILT release: it
+    re-renders from the template and render_config in its own manifest, and a missing, damaged,
+    unsupported or incomplete manifest fails closed. A damaged built release is never treated as
+    unbuilt.
+    """
+    if sv.status in (V.GENERATING, V.ABANDONED) or sv.content_json is None:
+        raise DeployInputError(f"Site v{sv.version} has no content to render.")
     content = WebsiteContent.model_validate(sv.content_json)
+    try:
+        if sv.status == V.DRAFT:
+            if sv.artifact_hash or sv.manifest_json:
+                raise DeployInputError(
+                    f"Site v{sv.version} is a draft but already records build artifacts."
+                )
+            if has_parent:
+                template_version, render_config = inherited_render(
+                    parent_manifest, ctx.links, has_parent=True
+                )
+            elif sv.template_version == TEMPLATE_VERSION:
+                template_version, render_config = TEMPLATE_VERSION, None
+            elif sv.template_version in (TEMPLATE_V2, None):
+                # None: a row stamped before versions were recorded; it renders as it always did
+                template_version = TEMPLATE_V2
+                render_config = default_render_config(ctx.links, TEMPLATE_V2)
+            elif sv.template_version in (TEMPLATE_V3, TEMPLATE_V4):
+                # A parentless draft builds on the template it was STAMPED with (an old site-3
+                # draft stays site-3) from its generation-time pins.
+                if generation_pins is None:
+                    raise DeployInputError(
+                        f"Site v{sv.version} has no recorded generation-time pins."
+                    )
+                template_version, render_config = inherited_render(
+                    None,
+                    ctx.links,
+                    has_parent=False,
+                    business_name=generation_pins["business_name"],
+                    price_guess=parse_pinned_price(generation_pins["price_guess"]),
+                    template_version=sv.template_version,
+                    visual_direction=generation_pins.get("visual_direction"),
+                    hero_layout=generation_pins.get("hero_layout"),
+                )
+            else:
+                raise DeployInputError(
+                    f"Site v{sv.version} records an unsupported template version."
+                )
+        else:
+            template_version, render_config = require_pinned(
+                sv.manifest_json, f"site v{sv.version}"
+            )
+    except ReleaseConfigError as exc:
+        raise DeployInputError(str(exc)) from None
     return render_site(
         content,
         business_name=claim.name,
         host=claim.host,
         price_guess=business.price_guess,
         links=ctx.links,
+        template_version=template_version,
+        render_config=render_config,
     )
 
 
 def _build(
     session: Session, business: Business, claim: Claim, ctx: DeployContext, sv: SiteVersion
 ) -> None:
-    site = _render(sv, business, claim, ctx)
+    parent_manifest = None
+    has_parent = sv.parent_version is not None
+    if has_parent:
+        parent = session.scalar(
+            select(SiteVersion).where(
+                SiteVersion.business_id == business.id, SiteVersion.version == sv.parent_version
+            )
+        )
+        if parent is None:
+            raise DeployInputError(
+                f"Site v{sv.version} declares parent v{sv.parent_version}, which does not exist."
+            )
+        parent_manifest = parent.manifest_json
+    generation_pins = None
+    if not has_parent and sv.template_version in (TEMPLATE_V3, TEMPLATE_V4):
+        generation_pins = _generation_pins(session, business, sv)
+    site = _render(
+        sv,
+        business,
+        claim,
+        ctx,
+        parent_manifest,
+        has_parent=has_parent,
+        generation_pins=generation_pins,
+    )
     ref = ctx.provider.publish(claim.host, sv.version, site)
     version_id = sv.id
 
@@ -351,7 +535,8 @@ def _build(
             raise status.StaleState(f"site v{row.version} is {row.status}, expected draft")
         row.artifact_hash = site.artifact_hash
         row.manifest_json = site.manifest
-        row.template_version = TEMPLATE_VERSION
+        row.template_version = site.manifest["template_version"]
+        row.content_hash = site.content_hash
         row.path = f"{claim.host}/releases/v{row.version}"
         row.status = V.BUILT
         _audit(
@@ -373,6 +558,11 @@ def _ensure_published(
     business: Business, claim: Claim, ctx: DeployContext, sv: SiteVersion
 ) -> None:
     """A built/failed version reuses its release; re-publish only if storage lost it."""
+    if sv.host != claim.host:  # never publish a release under a different host's directory
+        raise DeployInputError(
+            f"Site v{sv.version} was built for a different host ({sv.host!r}); "
+            f"the claimed host is {claim.host!r}."
+        )
     if sv.artifact_hash and ctx.provider.has_release(claim.host, sv.version, sv.artifact_hash):
         return
     site = _render(sv, business, claim, ctx)

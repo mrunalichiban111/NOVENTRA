@@ -5,7 +5,7 @@ exact release, never the WebsiteContent JSON or any assessment data. Stdlib `htm
 scripts are never executed. Skipped: <head>, script/style/noscript/template, any subtree marked
 `hidden` or `aria-hidden="true"` (e.g. the form honeypot), and hidden inputs. Template-added
 text (header badge, form labels, footer notes) is included because visitors see it.
-Attributes such as a theme class are ignored, so styling changes never alter the text.
+Attributes such as a theme class are ignored (except the `nav-chrome` marker above), so styling changes never alter the text.
 """
 
 from html.parser import HTMLParser
@@ -22,6 +22,10 @@ SECTION_CLASSES = {
     "faq": "faq",
     "cta": "cta",
 }
+# Navigation chrome (site-4 header links and its duplicate CTA) is page furniture, not business
+# content: an element with this class is excluded from the evaluated text. Templates site-1..3
+# never use it, so their extracted text is unchanged.
+CHROME_CLASS = "nav-chrome"
 _SKIP_TAGS = {"head", "script", "style", "noscript", "template", "svg"}
 _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source",
          "track", "wbr"}  # fmt: skip
@@ -57,7 +61,12 @@ class _Extractor(HTMLParser):
             return  # inputs carry no visible text (values/placeholders are not page copy)
         if tag in _BLOCK:
             self._flush()
-        hidden = tag in _SKIP_TAGS or "hidden" in a or a.get("aria-hidden", "").lower() == "true"
+        hidden = (
+            tag in _SKIP_TAGS
+            or "hidden" in a
+            or a.get("aria-hidden", "").lower() == "true"
+            or CHROME_CLASS in a.get("class", "").split()
+        )
         section = None
         if tag == "header":
             section = "header"
