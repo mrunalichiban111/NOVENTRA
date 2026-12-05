@@ -25,6 +25,8 @@ from app.deploy.site_model import (
     PINNED_TEMPLATES,
     SUPPORTED_TEMPLATES,
     TEMPLATE_V2,
+    TEMPLATE_V3,
+    TEMPLATE_V4,
     TEMPLATE_VERSION,
     SiteConfigError,
     SiteLinks,
@@ -44,7 +46,8 @@ TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 TEMPLATE_ASSETS: dict[str, tuple[str, str]] = {
     TEMPLATE_VERSION: ("site.html.j2", "site.css"),
     TEMPLATE_V2: ("site-2.html.j2", "site.css"),
-    CURRENT_TEMPLATE_VERSION: ("site-3.html.j2", "site-3.css"),
+    TEMPLATE_V3: ("site-3.html.j2", "site-3.css"),
+    TEMPLATE_V4: ("site-4.html.j2", "site-4.css"),
 }
 HTML_TEMPLATES = {version: assets[0] for version, assets in TEMPLATE_ASSETS.items()}
 HTML_TEMPLATE = HTML_TEMPLATES[TEMPLATE_VERSION]  # legacy name, kept for importers
@@ -60,6 +63,8 @@ FROZEN_SHA256: dict[str, str] = {
     "site.css": "7401d7c1fd8d0be591442525f666099098f2a00be2209445f6ce24f1c822a598",
     "site-3.html.j2": "5fe2cd46dde6d5bf3f66102ffd0adae807088012128662c60a363ffd983d45f4",
     "site-3.css": "7401d7c1fd8d0be591442525f666099098f2a00be2209445f6ce24f1c822a598",
+    "site-4.html.j2": "24caa013c007caa0f9259afb4aed3ce408b8a188b178d39a97002d047f97fa93",
+    "site-4.css": "51e817ff2bdf5d7e444e3e125778d1a6cfaa8d3b83b7580cb3913b46a275bda3",
 }
 
 
@@ -195,18 +200,27 @@ def inherited_render(
     has_parent: bool,
     business_name: str | None = None,
     price_guess: Decimal | None = None,
+    template_version: str = CURRENT_TEMPLATE_VERSION,
+    visual_direction: str | None = None,
+    hero_layout: str | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
     """(template_version, render_config) for a NEW release.
 
-    No parent (initial generation): the current template; its pins are created now from today's
-    operator settings and the given business name and price. A declared parent: its template
+    No parent (initial generation): `template_version` (default: the current template); its pins
+    are created now from today's operator settings, the given business name and price and, for
+    site-4, the visual direction and hero layout recorded at generation. A declared parent: its template
     version and pins, exactly (`site-1` stays `site-1`, `site-2` and `site-3` pass their own
     render_config; a site-3 child never reads the Business row). A parent whose manifest is
     missing, unreadable, unsupported or incomplete raises ReleaseConfigError.
     """
     if not has_parent:
-        return CURRENT_TEMPLATE_VERSION, default_render_config(
-            links, CURRENT_TEMPLATE_VERSION, business_name=business_name, price_guess=price_guess
+        return template_version, default_render_config(
+            links,
+            template_version,
+            business_name=business_name,
+            price_guess=price_guess,
+            visual_direction=visual_direction,
+            hero_layout=hero_layout,
         )
     return require_pinned(parent_manifest, "parent release")
 
@@ -253,6 +267,7 @@ def render_site(
         price_guess=price_guess,
         links=links,
         template_version=version,
+        visual=pinned if version == TEMPLATE_V4 else None,
     )
     chash = content_hash(content, version)
     files = {

@@ -127,17 +127,19 @@ def test_real_pipeline_creates_site3_pins_from_current_business_data(
     session_factory, live3, provider
 ) -> None:
     v1 = version_rows(session_factory, live3)[1]
-    assert v1.template_version == "site-3"
+    assert v1.template_version == "site-4"  # a genuinely new parentless build starts on site-4
     assert v1.manifest_json["render_config"] == {
         "waitlist": True,
         "abuse_email": "abuse@example.in",
         "business_name": "Tiffo",
         "price_guess": "1299.00",
+        "visual_direction": "hospitality",  # "tiffins" in the idea text, classified once
+        "hero_layout": "editorial",
     }
     html = provider.releases[HOST][1]["index.html"].decode()
     assert "Tiffo" in html and "₹1,299" in html and "<form" in html
     css = provider.releases[HOST][1]["styles.css"]
-    assert css == (TEMPLATES_DIR / "site-3.css").read_bytes()  # site-3's own stylesheet
+    assert css == (TEMPLATES_DIR / "site-4.css").read_bytes()  # the release's own stylesheet
 
 
 def test_site3_restore_and_arena_are_unaffected_by_business_and_config_drift(
@@ -225,7 +227,7 @@ def test_site3_draft_inherits_pins_after_business_row_changes(
     drift(sf, live3)  # after the original evaluation, before the draft
     flow._to_draft(sf, live3, llm, deps(provider))
     v = version_rows(sf, live3)
-    assert v[2].template_version == "site-3"
+    assert v[2].template_version == "site-4"  # the live release (new build) is site-4
     assert v[2].manifest_json["render_config"] == v[1].manifest_json["render_config"]
     draft = provider.releases[HOST][2]["index.html"].decode()
     assert "Tiffo" in draft and "₹1,299" in draft and "Renamed Co" not in draft
@@ -422,7 +424,7 @@ def test_site3_panel_retry_after_price_change_uses_the_pinned_price(session_fact
     (event,) = _generated_events(session_factory, live3)
     assert event.details["panel_price"] == "1299.00"
     assert event.details["price_source"] == "pinned"
-    assert event.details["live_version"] == 1 and event.details["template_version"] == "site-3"
+    assert event.details["live_version"] == 1 and event.details["template_version"] == "site-4"
 
 
 def test_legacy_panel_retry_keeps_live_price_behaviour_and_audits_it(

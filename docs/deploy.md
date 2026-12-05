@@ -178,3 +178,7 @@ header {
 GoDaddy DNS record creation, the public waitlist endpoint (FR-SITE-7), static ZIP download
 (FR-PR-12), rollback/takedown endpoints (FR-SITE-5 API, FR-GT-1), persona arena (M5),
 improvements (M6), frontend pages.
+
+## Template site-4 (visual upgrade)
+
+New parentless builds use `site-4`; releases and drafts with a declared parent keep their parent's template and pins. Its `render_config` adds two pins to the site-3 set: `visual_direction` (`hospitality|tech|services|neutral`) and `hero_layout` (`split|centered|editorial`). Both are chosen once at content generation (`app/deploy/visual.py`, deterministic keyword classifier over the idea text), stored in the content audit `render_pins`, then reused exactly. Assets `site-4.html.j2` and `site-4.css` are frozen (hash-guarded). The page is image-free by design (CSS art, system fonts); founder/external images are deferred.

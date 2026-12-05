@@ -49,6 +49,8 @@ from app.deploy.render import (
 from app.deploy.site_model import (
     CURRENT_TEMPLATE_VERSION,
     TEMPLATE_V2,
+    TEMPLATE_V3,
+    TEMPLATE_V4,
     TEMPLATE_VERSION,
     SiteConfigError,
     SiteLinks,
@@ -57,6 +59,7 @@ from app.deploy.site_model import (
     default_render_config,
     parse_pinned_price,
 )
+from app.deploy.visual import classify_direction, layout_for
 from app.llm.schemas import WebsiteContent
 from app.models import (
     SITE_OPEN_STATUSES,
@@ -234,12 +237,18 @@ def _start_generation(
                 select(func.max(SiteVersion.version)).where(SiteVersion.business_id == locked.id)
             )
             parent = deployed_version(session, locked.id)
+            # Only a parentless build starts on the current template; a child keeps its parent's.
+            stamp = CURRENT_TEMPLATE_VERSION
+            if parent is not None:
+                stamp = (parent.manifest_json or {}).get(
+                    "template_version"
+                ) or CURRENT_TEMPLATE_VERSION
             row = SiteVersion(
                 business_id=locked.id,
                 version=(last or 0) + 1,
                 status=V.GENERATING,
                 host=claim.host,
-                template_version=CURRENT_TEMPLATE_VERSION,
+                template_version=stamp,
                 parent_version=parent.version if parent else None,
                 generation_run_id=run_id,
                 generation_attempt=1,
@@ -311,30 +320,34 @@ def _generation_price(session: Session, business: Business, version_id: uuid.UUI
         raise DeployInputError(f"parent release: {exc}") from None
 
 
-def _generation_pins(
-    session: Session, business: Business, sv: SiteVersion
-) -> tuple[str, Decimal | None]:
-    """(business_name, price) recorded when this version's content was generated. A site-3
-    version without a valid record cannot be built: there is no fallback to live data."""
+def _generation_pins(session: Session, business: Business, sv: SiteVersion) -> dict[str, Any]:
+    """The pins recorded when this version's content was generated: business_name and
+    price_guess (site-3) plus visual_direction and hero_layout (site-4), exactly that key set.
+    A version without a valid record cannot be built: there is no fallback to live data and
+    nothing is re-derived (the direction is never re-classified)."""
     event = session.scalar(
         select(AuditLog).where(
             AuditLog.idempotency_key == f"{business.id}:site:v{sv.version}:content"
         )
     )
     pins = (event.details or {}).get("render_pins") if event is not None else None
+    keys = {"business_name", "price_guess"}
+    if sv.template_version == TEMPLATE_V4:
+        keys |= {"visual_direction", "hero_layout"}
     if (
         not isinstance(pins, dict)
-        or set(pins) != {"business_name", "price_guess"}
+        or set(pins) != keys
         or not isinstance(pins["business_name"], str)
     ):
         raise DeployInputError(
-            f"Site v{sv.version} has no recorded generation-time name and price; it cannot be "
+            f"Site v{sv.version} has no recorded generation-time pins; it cannot be "
             "built from today's business data."
         )
     try:
-        return pins["business_name"], parse_pinned_price(pins["price_guess"])
+        parse_pinned_price(pins["price_guess"])
     except SiteConfigError as exc:
         raise DeployInputError(f"Site v{sv.version} has an invalid recorded price: {exc}") from None
+    return dict(pins)
 
 
 def _generate(
@@ -378,7 +391,13 @@ def _generate(
         if row.status != V.GENERATING or row.generation_run_id != run_id:
             raise status.StaleState(f"site v{row.version} is no longer ours to fill")
         row.content_json = content.model_dump(mode="json")
-        row.content_hash = content_hash(content, CURRENT_TEMPLATE_VERSION)
+        pins: dict[str, Any] = {"business_name": claim.name, "price_guess": canonical_price(price)}
+        if row.template_version == TEMPLATE_V4 and row.parent_version is None:
+            # Classified exactly once, here, from the founder's own words; every later build,
+            # retry, Arena re-render and draft reads these pins instead.
+            direction = classify_direction(business.idea_text, business.target_customer)
+            pins |= {"visual_direction": direction, "hero_layout": layout_for(direction)}
+        row.content_hash = content_hash(content, row.template_version or CURRENT_TEMPLATE_VERSION)
         row.status = V.DRAFT
         row.error = None
         _audit(
@@ -391,7 +410,7 @@ def _generate(
             content_hash=row.content_hash,
             # What this copy was generated from. A site-3 build pins exactly these values, even
             # if the Business row changes before (or long after) the build, e.g. on a retry.
-            render_pins={"business_name": claim.name, "price_guess": canonical_price(price)},
+            render_pins=pins,
         )
 
     checkpoint(session, business.id, S.DEPLOYING, store)
@@ -408,7 +427,7 @@ def _render(
     parent_manifest: dict | None = None,
     *,
     has_parent: bool = False,
-    generation_pins: tuple[str, Decimal | None] | None = None,
+    generation_pins: dict[str, Any] | None = None,
 ) -> RenderedSite:
     """Render a version, keyed on its persisted lifecycle status.
 
@@ -441,14 +460,22 @@ def _render(
                 # None: a row stamped before versions were recorded; it renders as it always did
                 template_version = TEMPLATE_V2
                 render_config = default_render_config(ctx.links, TEMPLATE_V2)
-            elif sv.template_version == CURRENT_TEMPLATE_VERSION:
+            elif sv.template_version in (TEMPLATE_V3, TEMPLATE_V4):
+                # A parentless draft builds on the template it was STAMPED with (an old site-3
+                # draft stays site-3) from its generation-time pins.
                 if generation_pins is None:
                     raise DeployInputError(
-                        f"Site v{sv.version} has no recorded generation-time name and price."
+                        f"Site v{sv.version} has no recorded generation-time pins."
                     )
-                name, price = generation_pins
                 template_version, render_config = inherited_render(
-                    None, ctx.links, has_parent=False, business_name=name, price_guess=price
+                    None,
+                    ctx.links,
+                    has_parent=False,
+                    business_name=generation_pins["business_name"],
+                    price_guess=parse_pinned_price(generation_pins["price_guess"]),
+                    template_version=sv.template_version,
+                    visual_direction=generation_pins.get("visual_direction"),
+                    hero_layout=generation_pins.get("hero_layout"),
                 )
             else:
                 raise DeployInputError(
@@ -488,7 +515,7 @@ def _build(
             )
         parent_manifest = parent.manifest_json
     generation_pins = None
-    if not has_parent and sv.template_version == CURRENT_TEMPLATE_VERSION:
+    if not has_parent and sv.template_version in (TEMPLATE_V3, TEMPLATE_V4):
         generation_pins = _generation_pins(session, business, sv)
     site = _render(
         sv,

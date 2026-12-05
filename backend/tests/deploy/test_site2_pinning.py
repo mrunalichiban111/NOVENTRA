@@ -118,9 +118,37 @@ def test_inheritance_keeps_the_parent_template_and_never_migrates() -> None:
     assert pinned_render({}) == (None, None)
 
 
-def test_parentless_initial_generation_creates_site3_pins_from_current_data() -> None:
+def test_parentless_initial_generation_creates_site4_pins_from_current_data() -> None:
+    """A genuinely new parentless build now starts on the current template (site-4)."""
     assert inherited_render(
-        None, ON, has_parent=False, business_name="LocalLoop", price_guess=Decimal("149")
+        None,
+        ON,
+        has_parent=False,
+        business_name="LocalLoop",
+        price_guess=Decimal("149"),
+        visual_direction="neutral",
+        hero_layout="centered",
+    ) == (
+        "site-4",
+        {
+            "waitlist": True,
+            "abuse_email": "abuse@example.in",
+            "business_name": "LocalLoop",
+            "price_guess": "149.00",
+            "visual_direction": "neutral",
+            "hero_layout": "centered",
+        },
+    )
+
+
+def test_parentless_site3_pins_are_unchanged_when_site3_is_requested() -> None:
+    assert inherited_render(
+        None,
+        ON,
+        has_parent=False,
+        business_name="LocalLoop",
+        price_guess=Decimal("149"),
+        template_version="site-3",
     ) == (
         "site-3",
         {
@@ -130,7 +158,9 @@ def test_parentless_initial_generation_creates_site3_pins_from_current_data() ->
             "price_guess": "149.00",
         },
     )
-    version, cfg = inherited_render(None, OFF, has_parent=False, business_name="X Co")
+    version, cfg = inherited_render(
+        None, OFF, has_parent=False, business_name="X Co", template_version="site-3"
+    )
     assert version == "site-3" and cfg["waitlist"] is False and cfg["price_guess"] is None
 
 
@@ -284,12 +314,14 @@ def manifests(sf, bid):  # noqa: ANN001, ANN201
 def test_new_release_is_site3_with_its_pins_recorded(session_factory) -> None:
     bid = live_with_links(session_factory, ON)
     v1 = manifests(session_factory, bid)[1]
-    assert v1.template_version == "site-3" and v1.manifest_json["template_version"] == "site-3"
+    assert v1.template_version == "site-4" and v1.manifest_json["template_version"] == "site-4"
     assert v1.manifest_json["render_config"] == {
         "waitlist": True,
         "abuse_email": "abuse@example.in",
         "business_name": "Tiffo",
         "price_guess": "1299.00",
+        "visual_direction": "hospitality",
+        "hero_layout": "editorial",
     }
     assert v1.content_hash == v1.manifest_json["content_hash"]
 

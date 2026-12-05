@@ -101,6 +101,8 @@ def test_frozen_assets_match_their_recorded_hashes() -> None:
         "site.css",
         "site-3.html.j2",
         "site-3.css",
+        "site-4.html.j2",  # site-4 added; the site-1/2/3 entries above are unchanged
+        "site-4.css",
     }
     assert FROZEN_SHA256["site-3.html.j2"] == (
         "5fe2cd46dde6d5bf3f66102ffd0adae807088012128662c60a363ffd983d45f4"
@@ -204,7 +206,7 @@ def test_a_future_version_can_use_separate_assets_without_touching_frozen_ones(
     scratch_templates,
     monkeypatch,  # noqa: ANN001
 ) -> None:
-    """A hypothetical site-4 with its own html and css leaves site-1/2/3 byte-identical."""
+    """A hypothetical site-5 with its own html and css leaves site-1/2/3 byte-identical."""
 
     def all_three():  # noqa: ANN202
         return {
@@ -220,23 +222,23 @@ def test_a_future_version_can_use_separate_assets_without_touching_frozen_ones(
             for v in ("site-1", "site-2", "site-3")
         }
 
-    def load_site4_ok() -> bool:
-        site = build("site-4", ON)  # unpinned, unfrozen assets
-        return b"site-4 only" in site.files["styles.css"] and b"Jump" in site.files["index.html"]
+    def load_site5_ok() -> bool:
+        site = build("site-5", ON)  # unpinned, unfrozen assets
+        return b"site-5 only" in site.files["styles.css"] and b"Jump" in site.files["index.html"]
 
     before = all_three()
-    (scratch_templates / "site-4.css").write_bytes(b"/* site-4 only */\nbody { margin: 0; }\n")
-    (scratch_templates / "site-4.html.j2").write_bytes(
+    (scratch_templates / "site-5.css").write_bytes(b"/* site-5 only */\nbody { margin: 0; }\n")
+    (scratch_templates / "site-5.html.j2").write_bytes(
         (scratch_templates / "site-3.html.j2").read_bytes().replace(b"Skip to content", b"Jump")
     )
-    monkeypatch.setitem(TEMPLATE_ASSETS, "site-4", ("site-4.html.j2", "site-4.css"))
-    monkeypatch.setitem(render_mod.HTML_TEMPLATES, "site-4", "site-4.html.j2")
+    monkeypatch.setitem(TEMPLATE_ASSETS, "site-5", ("site-5.html.j2", "site-5.css"))
+    monkeypatch.setitem(render_mod.HTML_TEMPLATES, "site-5", "site-5.html.j2")
     monkeypatch.setattr(
-        render_mod, "SUPPORTED_TEMPLATES", (*render_mod.SUPPORTED_TEMPLATES, "site-4")
+        render_mod, "SUPPORTED_TEMPLATES", (*render_mod.SUPPORTED_TEMPLATES, "site-5")
     )
-    html_name, css = render_mod.load_assets("site-4")  # unfrozen: no hash guard
-    assert html_name == "site-4.html.j2" and b"site-4 only" in css
-    assert load_site4_ok()
+    html_name, css = render_mod.load_assets("site-5")  # unfrozen: no hash guard
+    assert html_name == "site-5.html.j2" and b"site-5 only" in css
+    assert load_site5_ok()
     assert all_three() == before
 
 

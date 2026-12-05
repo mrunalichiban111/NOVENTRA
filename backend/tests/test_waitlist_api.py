@@ -49,12 +49,26 @@ def test_valid_signup_redirects_to_constant_thanks_and_stores_lowercase_email(
     assert row.business_id == live
 
 
-def test_thanks_page_needs_no_script_or_inline_style(client) -> None:
+def test_thanks_page_is_styled_self_contained_and_safe(client) -> None:
     r = client.get(waitlist.THANKS_PATH)
-    assert r.status_code == 200 and "Thank you" in r.text
+    assert r.status_code == 200 and "You&#x27;re on the list!" not in r.text
+    assert "You're on the list!" in r.text
+    assert "Back to website" in r.text and 'href="/"' in r.text
+    assert "NOVENTRA" in r.text and "BetaBazaar" not in r.text
     assert "<script" not in r.text and "style=" not in r.text and "<style" not in r.text
+    assert "http://" not in r.text and "https://" not in r.text and "@" not in r.text
     csp = r.headers["content-security-policy"]
-    assert "default-src 'none'" in csp and "unsafe-inline" not in csp and "script-src" not in csp
+    assert "default-src 'none'" in csp and "style-src 'self'" in csp
+    assert "unsafe-inline" not in csp and "script-src" not in csp
+    css = client.get(waitlist.THANKS_PATH, params={"asset": "css"})
+    assert css.status_code == 200 and css.headers["content-type"].startswith("text/css")
+    assert "prefers-reduced-motion" in css.text and ":focus-visible" in css.text
+    assert "url(" not in css.text and "@import" not in css.text and "http" not in css.text
+
+
+def test_thanks_ignores_query_and_never_echoes_input(client) -> None:
+    r = client.get(waitlist.THANKS_PATH, params={"next": "https://evil.example", "email": "a@b.co"})
+    assert "evil.example" not in r.text and "a@b.co" not in r.text and 'href="/"' in r.text
 
 
 @pytest.mark.parametrize("bad", ["", "nope", "a@b", "a b@example.com", "x" * 330 + "@example.com"])

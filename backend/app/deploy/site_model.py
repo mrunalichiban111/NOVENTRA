@@ -16,6 +16,7 @@ from decimal import Decimal
 from typing import Any
 from urllib.parse import urlsplit
 
+from app.deploy.visual import check_direction, check_layout
 from app.llm.content_rules import text_problems
 from app.llm.schemas import WebsiteContent
 
@@ -27,10 +28,15 @@ from app.llm.schemas import WebsiteContent
 # config nor the live Business row can alter an existing site-3 release.
 TEMPLATE_VERSION = "site-1"
 TEMPLATE_V2 = "site-2"
-CURRENT_TEMPLATE_VERSION = "site-3"
-SUPPORTED_TEMPLATES = (TEMPLATE_VERSION, TEMPLATE_V2, CURRENT_TEMPLATE_VERSION)
-PINNED_TEMPLATES = (TEMPLATE_V2, CURRENT_TEMPLATE_VERSION)  # same-origin form + render_config
-FULLY_PINNED_TEMPLATES = (CURRENT_TEMPLATE_VERSION,)  # also pin business_name and price_guess
+TEMPLATE_V3 = "site-3"
+# `site-4` (visual upgrade) additionally pins the visual direction and hero layout. It is the
+# template of genuinely NEW parentless builds only: a release or draft with a declared parent
+# keeps that parent's template version and pins exactly.
+TEMPLATE_V4 = "site-4"
+CURRENT_TEMPLATE_VERSION = TEMPLATE_V4
+SUPPORTED_TEMPLATES = (TEMPLATE_VERSION, TEMPLATE_V2, TEMPLATE_V3, TEMPLATE_V4)
+PINNED_TEMPLATES = (TEMPLATE_V2, TEMPLATE_V3, TEMPLATE_V4)  # same-origin form + render_config
+FULLY_PINNED_TEMPLATES = (TEMPLATE_V3, TEMPLATE_V4)  # also pin business_name and price_guess
 WAITLIST_PATH = "/api/public/waitlist"  # same-origin form target (Caddy proxies it to the API)
 NO_PRICE_NOTE = "Pricing will be shared before launch."
 PRICE_NOTE = "Planned launch price, to be confirmed before launch."
@@ -113,6 +119,7 @@ def pricing_view(content: WebsiteContent, price_guess: Decimal | None) -> dict[s
 
 _PRICE_PIN = re.compile(r"\d{1,12}\.\d{2}")
 _SITE3_KEYS = frozenset({"waitlist", "abuse_email", "business_name", "price_guess"})
+_SITE4_KEYS = _SITE3_KEYS | {"visual_direction", "hero_layout"}
 
 
 def canonical_price(price_guess: Decimal | None) -> str | None:
@@ -145,6 +152,8 @@ def default_render_config(
     *,
     business_name: str | None = None,
     price_guess: Decimal | None = None,
+    visual_direction: str | None = None,
+    hero_layout: str | None = None,
 ) -> dict[str, Any]:
     """Settings a brand-new pinned release records: operator toggles (and, for site-3, the
     business name and price) read once, at the moment its first build creates the pins."""
@@ -157,6 +166,12 @@ def default_render_config(
             raise SiteConfigError("a business name is required to create site-3 pins")
         config["business_name"] = _check_name(business_name)
         config["price_guess"] = canonical_price(price_guess)
+    if version == TEMPLATE_V4:  # chosen once at generation, never derived at render time
+        try:
+            config["visual_direction"] = check_direction(visual_direction)
+            config["hero_layout"] = check_layout(hero_layout)
+        except ValueError as exc:
+            raise SiteConfigError(str(exc)) from None
     return config
 
 
@@ -175,9 +190,10 @@ def normalize_render_config(
         raise SiteConfigError("pinned abuse_email is not a valid email address")
     if version not in FULLY_PINNED_TEMPLATES:
         return {"waitlist": bool(config.get("waitlist")), "abuse_email": abuse}
-    if set(config) != _SITE3_KEYS:
+    keys = _SITE4_KEYS if version == TEMPLATE_V4 else _SITE3_KEYS
+    if set(config) != keys:
         raise SiteConfigError(
-            "site-3 render_config must have exactly " + ", ".join(sorted(_SITE3_KEYS))
+            f"{version} render_config must have exactly " + ", ".join(sorted(keys))
         )
     if not isinstance(config["waitlist"], bool):
         raise SiteConfigError("pinned waitlist must be a boolean")
@@ -193,12 +209,19 @@ def normalize_render_config(
     price = config["price_guess"]
     if price is not None and (not isinstance(price, str) or not _PRICE_PIN.fullmatch(price)):
         raise SiteConfigError("pinned price_guess must be null or a two-decimal string")
-    return {
+    pinned = {
         "waitlist": config["waitlist"],
         "abuse_email": abuse,
         "business_name": name,
         "price_guess": price,
     }
+    if version == TEMPLATE_V4:
+        try:
+            pinned["visual_direction"] = check_direction(config["visual_direction"])
+            pinned["hero_layout"] = check_layout(config["hero_layout"])
+        except ValueError as exc:
+            raise SiteConfigError(f"pinned {exc}") from None
+    return pinned
 
 
 def links_from_render_config(config: Mapping[str, Any]) -> SiteLinks:
@@ -231,6 +254,7 @@ def build_site_model(
     price_guess: Decimal | None,
     links: SiteLinks,
     template_version: str | None = None,
+    visual: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Plain dict/list/str context for the sandboxed template (no objects with methods).
 
@@ -250,7 +274,7 @@ def build_site_model(
         "default-src 'none'; style-src 'self'; img-src 'self' data:; "
         f"form-action {form_src}; base-uri 'none'"
     )
-    return {
+    model: dict[str, Any] = {
         "business_name": _check_name(business_name),
         "host": host,
         "lang": "en",
@@ -262,3 +286,9 @@ def build_site_model(
         "collects_interest": links.waitlist_action is not None,
         "template_version": version,
     }
+    if version == TEMPLATE_V4:  # pinned ids only; the template builds its body classes from them
+        if visual is None:
+            raise SiteConfigError("site-4 needs its pinned visual direction and hero layout")
+        model["visual_direction"] = check_direction(visual.get("visual_direction"))
+        model["hero_layout"] = check_layout(visual.get("hero_layout"))
+    return model

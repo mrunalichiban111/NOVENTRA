@@ -45,7 +45,7 @@ def test_successful_delivery_builds_expected_message(
 
 
 def test_honeypot_is_silent_and_not_stored(client, session: Session) -> None:
-    response = client.post("/public/contact", json={**PAYLOAD, "website": "bot"})
+    response = client.post("/api/public/contact", json={**PAYLOAD, "website": "bot"})
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
     assert session.scalar(select(ContactMessage)) is None

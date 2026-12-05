@@ -27,7 +27,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from urllib.parse import parse_qs
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse
 from pydantic import EmailStr, TypeAdapter, ValidationError
@@ -53,10 +53,13 @@ _PORT = re.compile(r":\d{1,5}$")
 
 ip_limiter = RateLimiter(config.WAITLIST_IP_PER_HOUR, window_seconds=3600.0)
 
-# Plain page, no scripts, no inline styles, no external resources: it works under any CSP that
-# starts from default-src 'none'. Its own CSP (below) is no looser than the generated sites'.
+# No scripts, no inline styles, no external resources. The stylesheet is served from this same
+# path (`?asset=css`) because Caddy's CSP (`style-src 'self'`) blocks inline <style> and only
+# routes the two waitlist paths. Its own CSP (below) is no looser than the generated sites'.
 _PAGE_HEADERS = {
-    "Content-Security-Policy": "default-src 'none'; base-uri 'none'; form-action 'none'",
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'none'"
+    ),
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
@@ -71,6 +74,58 @@ def _page(title: str, message: str, status_code: int = 200) -> HTMLResponse:
         f'<p>{message}</p>\n<p><a href="/">Back to the site</a></p>\n</main>\n</body>\n</html>\n'
     )
     return HTMLResponse(html, status_code=status_code, headers=_PAGE_HEADERS)
+
+
+_CSS_URL = THANKS_PATH + "?asset=css"
+
+_THANKS_CSS = """\
+:root{color-scheme:light dark;--bg:#f4f6fb;--card:#fff;--ink:#14213d;--muted:#475569;
+--accent:#0f766e;--accent-ink:#fff;--ring:#1d4ed8;--line:#e2e8f0}
+@media (prefers-color-scheme:dark){:root{--bg:#0b1220;--card:#131c2e;--ink:#f1f5f9;
+--muted:#b6c2d4;--accent:#2dd4bf;--accent-ink:#06201d;--ring:#93c5fd;--line:#24314a}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:1.5rem;background:var(--bg);
+color:var(--ink);font-family:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+line-height:1.6}
+main{width:100%;max-width:30rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:1.25rem;
+padding:2.5rem 2rem;text-align:center;box-shadow:0 10px 30px rgba(15,23,42,.08);
+animation:rise .5s ease-out both}
+.check{width:4rem;height:4rem;margin:0 auto 1.25rem;border-radius:50%;background:var(--accent);
+color:var(--accent-ink);display:grid;place-items:center}
+.check svg{width:2rem;height:2rem}
+h1{margin:0 0 .75rem;font-size:clamp(1.6rem,5vw,2rem);line-height:1.2}
+p{margin:0 0 1rem;color:var(--muted)}
+.next{margin:1.5rem 0;padding:1rem 1.25rem;border-radius:.75rem;border:1px solid var(--line);
+text-align:left}
+.next h2{margin:0 0 .35rem;font-size:1rem;color:var(--ink)}
+.next p{margin:0;font-size:.95rem}
+.back{display:inline-block;padding:.8rem 1.6rem;border-radius:.75rem;background:var(--accent);
+color:var(--accent-ink);font-weight:600;text-decoration:none}
+.back:hover{filter:brightness(1.08)}
+a:focus-visible{outline:3px solid var(--ring);outline-offset:3px}
+footer{margin-top:1.25rem;text-align:center;font-size:.8rem;color:var(--muted)}
+@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){.card{animation:none}.back{transition:none}}
+@media (max-width:30rem){.card{padding:2rem 1.25rem}}
+"""
+
+_THANKS_HTML = (
+    '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+    '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+    "<title>You're on the list!</title>\n"
+    f'<link rel="stylesheet" href="{_CSS_URL}">\n</head>\n<body>\n<main>\n'
+    '<section class="card" aria-labelledby="t">\n'
+    '<div class="check" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" '
+    'stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">'
+    '<path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>\n'
+    '<h1 id="t">You\'re on the list!</h1>\n'
+    "<p>Thanks for signing up. Your spot on the waitlist is confirmed.</p>\n"
+    '<div class="next"><h2>What happens next</h2>'
+    "<p>The team behind this site will get in touch if there is news to share.</p></div>\n"
+    '<a class="back" href="/">Back to website</a>\n</section>\n'
+    "<footer>Site built with NOVENTRA</footer>\n</main>\n</body>\n</html>\n"
+)
 
 
 def site_host(request: Request) -> str | None:
@@ -178,5 +233,7 @@ def _signup(session: Session, host: str, form: dict[str, str]) -> Response:
 
 
 @router.get("/public/waitlist/thanks")
-def thanks() -> HTMLResponse:
-    return _page("Thank you", "You are on the list. We will be in touch when there is news.")
+def thanks(asset: Annotated[str | None, Query(max_length=8)] = None) -> Response:
+    if asset == "css":
+        return Response(_THANKS_CSS, media_type="text/css", headers=_PAGE_HEADERS)
+    return HTMLResponse(_THANKS_HTML, headers=_PAGE_HEADERS)
