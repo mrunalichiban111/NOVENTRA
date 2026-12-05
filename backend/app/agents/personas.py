@@ -47,10 +47,16 @@ def assert_haiku() -> str:
     return model
 
 
-def panel_prompt(business: Business) -> str:
+_BUSINESS_PRICE: Any = object()  # sentinel: "use the Business row's price" (legacy behaviour)
+
+
+def panel_prompt(business: Business, price_guess: Any = _BUSINESS_PRICE) -> str:
+    """`price_guess` lets a caller state the price of the page actually being evaluated (a
+    site-3 release's pinned price); by default the Business row's price is used, as before."""
     pm = business.premortem_json or {}
     target = pm.get("target_customer") or business.target_customer
-    price = f"INR {business.price_guess}" if business.price_guess is not None else "not stated"
+    shown = business.price_guess if price_guess is _BUSINESS_PRICE else price_guess
+    price = f"INR {shown}" if shown is not None else "not stated"
     budget = (
         f"INR {business.starting_budget}" if business.starting_budget is not None else "not stated"
     )
@@ -66,11 +72,19 @@ def panel_prompt(business: Business) -> str:
 
 
 def generate_panel(
-    business: Business, *, run_id: str, run_llm: RunLLM = run_structured
+    business: Business,
+    *,
+    run_id: str,
+    run_llm: RunLLM = run_structured,
+    price_guess: Any = _BUSINESS_PRICE,
 ) -> tuple[list[dict[str, Any]], str]:
     """One strong-model call. Returns (personas with Python-assigned ids p01..p30, model id)."""
     result = run_llm(
-        PANEL_TASK, PersonaPanelOut, panel_prompt(business), business_id=business.id, run_id=run_id
+        PANEL_TASK,
+        PersonaPanelOut,
+        panel_prompt(business, price_guess),
+        business_id=business.id,
+        run_id=run_id,
     )
     personas = [
         {"id": f"p{i + 1:02d}", **p.model_dump()} for i, p in enumerate(result.data.personas)

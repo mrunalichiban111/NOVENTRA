@@ -306,13 +306,13 @@ def test_arena_rerender_of_a_damaged_site1_release_is_still_hash_verified(
     assert 'name="site"' in html
 
 
-def test_arena_rerender_of_a_damaged_site2_release_is_refused_by_the_hash(
+def test_arena_rerender_of_a_damaged_pinned_release_is_refused_by_the_hash(
     session_factory,
 ) -> None:
-    bid = live_business(session_factory)  # a genuine site-2 release
+    bid = live_business(session_factory)  # a genuine site-3 release
     with session_factory() as s:
         sv = s.scalar(select(SiteVersion).where(SiteVersion.business_id == bid))
-        assert sv.template_version == "site-2"
+        assert sv.template_version == "site-3"
         sv.manifest_json = {}  # damaged: arena falls back to legacy, whose bytes differ
         with pytest.raises(arena.ReleaseUnavailable):
             arena.release_html(s, s.get(Business, bid), sv)

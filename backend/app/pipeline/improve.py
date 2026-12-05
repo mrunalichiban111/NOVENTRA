@@ -31,7 +31,7 @@ from app.agents import improvement as rewrite_agent
 from app.agents.premortem import RunLLM
 from app.deploy import service
 from app.deploy.providers import DeployProvider
-from app.deploy.render import inherited_render, render_site
+from app.deploy.render import ReleaseConfigError, inherited_render, release_price, render_site
 from app.deploy.visible_text import extract_visible_text
 from app.finance.scoring import ComparableKey, comparable
 from app.llm.schemas import WebsiteContent
@@ -468,7 +468,12 @@ def generate_proposal(
         (qtext[qid], a["value"] if a["status"] == "answered" else "not decided")
         for qid, a in (attempt.answers_json or {}).items()
     ]
-    pricing_visible = business.price_guess is not None
+    try:  # site-3: the price the live page shows is its PINNED price, never the Business row
+        price = release_price(live.manifest_json, business.price_guess)
+    except ReleaseConfigError as exc:
+        session.rollback()
+        raise ProposalNotReady(f"The live release's recorded settings are invalid: {exc}") from None
+    pricing_visible = price is not None
     original = session.get(PersonaEvaluation, attempt.original_evaluation_id)
     prompt = rewrite_agent.rewrite_prompt(
         editable_fields(content, pricing_visible),
@@ -476,9 +481,7 @@ def generate_proposal(
         answers,
         evidence=rewrite_agent.panel_evidence(original),
     )
-    facts = " ".join(a for _, a in answers) + (
-        f" {business.price_guess}" if business.price_guess is not None else ""
-    )
+    facts = " ".join(a for _, a in answers) + (f" {price}" if price is not None else "")
     attempt_id = attempt.id
     session.commit()  # release the lock during the model call
     run_id = f"rewrite-{uuid.uuid4().hex[:12]}"

@@ -19,12 +19,18 @@ from urllib.parse import urlsplit
 from app.llm.content_rules import text_problems
 from app.llm.schemas import WebsiteContent
 
-# `site-1` is the frozen legacy template: render_site() defaults to it so existing releases (and
-# any re-render of them) stay byte-identical. New builds ask for CURRENT_TEMPLATE_VERSION and pin
-# their settings in the manifest's `render_config`, so later config changes cannot alter them.
+# Template versions. `site-1` and `site-2` are FROZEN legacy versions (their assets are
+# hash-guarded in render.py): render_site() defaults to `site-1` so old releases re-render
+# byte-identically. `site-2` pins only the operator links. New builds use CURRENT_TEMPLATE_VERSION
+# (`site-3`), which pins everything a re-render needs besides the content: the operator links, the
+# business name and the price. Pins live in the manifest's `render_config`, so neither operator
+# config nor the live Business row can alter an existing site-3 release.
 TEMPLATE_VERSION = "site-1"
-CURRENT_TEMPLATE_VERSION = "site-2"
-SUPPORTED_TEMPLATES = (TEMPLATE_VERSION, CURRENT_TEMPLATE_VERSION)
+TEMPLATE_V2 = "site-2"
+CURRENT_TEMPLATE_VERSION = "site-3"
+SUPPORTED_TEMPLATES = (TEMPLATE_VERSION, TEMPLATE_V2, CURRENT_TEMPLATE_VERSION)
+PINNED_TEMPLATES = (TEMPLATE_V2, CURRENT_TEMPLATE_VERSION)  # same-origin form + render_config
+FULLY_PINNED_TEMPLATES = (CURRENT_TEMPLATE_VERSION,)  # also pin business_name and price_guess
 WAITLIST_PATH = "/api/public/waitlist"  # same-origin form target (Caddy proxies it to the API)
 NO_PRICE_NOTE = "Pricing will be shared before launch."
 PRICE_NOTE = "Planned launch price, to be confirmed before launch."
@@ -105,17 +111,94 @@ def pricing_view(content: WebsiteContent, price_guess: Decimal | None) -> dict[s
     }
 
 
-def default_render_config(links: SiteLinks) -> dict[str, Any]:
-    """Settings a brand-new `site-2` release pins: operator toggles read once, at build time."""
-    return {"waitlist": links.waitlist_action is not None, "abuse_email": links.abuse_email}
+_PRICE_PIN = re.compile(r"\d{1,12}\.\d{2}")
+_SITE3_KEYS = frozenset({"waitlist", "abuse_email", "business_name", "price_guess"})
 
 
-def normalize_render_config(config: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate a pinned render_config (from a manifest). Unknown keys are dropped."""
+def canonical_price(price_guess: Decimal | None) -> str | None:
+    """The pinned form of a price: two-decimal string (e.g. '149.00') or None (not stated)."""
+    if price_guess is None:
+        return None
+    if price_guess < 0:
+        raise ValueError("price cannot be negative")
+    return f"{price_guess.quantize(Decimal('0.01')):f}"
+
+
+def parse_pinned_price(value: Any) -> Decimal | None:
+    """Strict inverse of `canonical_price`: None or an exact '<n>.<nn>' string, else an error."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not _PRICE_PIN.fullmatch(value):
+        raise SiteConfigError("a recorded price must be null or a two-decimal string")
+    return Decimal(value)
+
+
+def pinned_price(config: Mapping[str, Any]) -> Decimal | None:
+    """The price of a fully pinned render_config (already validated by normalize)."""
+    value = config["price_guess"]
+    return None if value is None else Decimal(value)
+
+
+def default_render_config(
+    links: SiteLinks,
+    version: str = TEMPLATE_V2,
+    *,
+    business_name: str | None = None,
+    price_guess: Decimal | None = None,
+) -> dict[str, Any]:
+    """Settings a brand-new pinned release records: operator toggles (and, for site-3, the
+    business name and price) read once, at the moment its first build creates the pins."""
+    config: dict[str, Any] = {
+        "waitlist": links.waitlist_action is not None,
+        "abuse_email": links.abuse_email,
+    }
+    if version in FULLY_PINNED_TEMPLATES:
+        if business_name is None:
+            raise SiteConfigError("a business name is required to create site-3 pins")
+        config["business_name"] = _check_name(business_name)
+        config["price_guess"] = canonical_price(price_guess)
+    return config
+
+
+def normalize_render_config(
+    config: Mapping[str, Any], version: str = TEMPLATE_V2
+) -> dict[str, Any]:
+    """Validate a pinned render_config (from a manifest).
+
+    `site-2`: waitlist/abuse_email as before (unknown keys dropped). `site-3` is strict: exactly
+    {waitlist: bool, abuse_email: str|None, business_name, price_guess: '<n>.<nn>'|None}; a
+    missing key, a wrong type, an invalid value or an extra key is an error. Nothing is ever
+    defaulted from live data.
+    """
     abuse = config.get("abuse_email")
     if abuse is not None and (not isinstance(abuse, str) or not _EMAIL.fullmatch(abuse)):
         raise SiteConfigError("pinned abuse_email is not a valid email address")
-    return {"waitlist": bool(config.get("waitlist")), "abuse_email": abuse}
+    if version not in FULLY_PINNED_TEMPLATES:
+        return {"waitlist": bool(config.get("waitlist")), "abuse_email": abuse}
+    if set(config) != _SITE3_KEYS:
+        raise SiteConfigError(
+            "site-3 render_config must have exactly " + ", ".join(sorted(_SITE3_KEYS))
+        )
+    if not isinstance(config["waitlist"], bool):
+        raise SiteConfigError("pinned waitlist must be a boolean")
+    name = config["business_name"]
+    if not isinstance(name, str):
+        raise SiteConfigError("pinned business_name must be a string")
+    try:
+        canonical = _check_name(name)
+    except ValueError as exc:
+        raise SiteConfigError(f"pinned business_name is invalid: {exc}") from None
+    if canonical != name:
+        raise SiteConfigError("pinned business_name must not have surrounding whitespace")
+    price = config["price_guess"]
+    if price is not None and (not isinstance(price, str) or not _PRICE_PIN.fullmatch(price)):
+        raise SiteConfigError("pinned price_guess must be null or a two-decimal string")
+    return {
+        "waitlist": config["waitlist"],
+        "abuse_email": abuse,
+        "business_name": name,
+        "price_guess": price,
+    }
 
 
 def links_from_render_config(config: Mapping[str, Any]) -> SiteLinks:
@@ -159,7 +242,7 @@ def build_site_model(
     data.pop("pricing")
     if not _HOST.fullmatch(host):
         raise ValueError("host must be a lowercase DNS name")
-    if version == CURRENT_TEMPLATE_VERSION:
+    if version in PINNED_TEMPLATES:
         form_src = "'self'" if links.waitlist_action else "'none'"
     else:
         form_src = links.form_origin or "'none'"

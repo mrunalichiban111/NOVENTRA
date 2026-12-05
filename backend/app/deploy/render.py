@@ -21,7 +21,10 @@ from jinja2.sandbox import SandboxedEnvironment
 
 from app.deploy.site_model import (
     CURRENT_TEMPLATE_VERSION,
+    FULLY_PINNED_TEMPLATES,
+    PINNED_TEMPLATES,
     SUPPORTED_TEMPLATES,
+    TEMPLATE_V2,
     TEMPLATE_VERSION,
     SiteConfigError,
     SiteLinks,
@@ -30,14 +33,34 @@ from app.deploy.site_model import (
     default_render_config,
     links_from_render_config,
     normalize_render_config,
+    pinned_price,
 )
 from app.deploy.validate import validate_artifacts
 from app.llm.schemas import WebsiteContent
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
-HTML_TEMPLATES = {TEMPLATE_VERSION: "site.html.j2", CURRENT_TEMPLATE_VERSION: "site-2.html.j2"}
+# Each template version names its OWN html template and stylesheet; nothing is shared implicitly,
+# so a new version can change either without touching any older release's bytes.
+TEMPLATE_ASSETS: dict[str, tuple[str, str]] = {
+    TEMPLATE_VERSION: ("site.html.j2", "site.css"),
+    TEMPLATE_V2: ("site-2.html.j2", "site.css"),
+    CURRENT_TEMPLATE_VERSION: ("site-3.html.j2", "site-3.css"),
+}
+HTML_TEMPLATES = {version: assets[0] for version, assets in TEMPLATE_ASSETS.items()}
 HTML_TEMPLATE = HTML_TEMPLATES[TEMPLATE_VERSION]  # legacy name, kept for importers
-CSS_FILE = "site.css"
+CSS_FILE = "site.css"  # legacy name (site-1 / site-2 stylesheet)
+
+# sha256 of the assets of the FROZEN versions (site-1, site-2), taken from the committed files.
+# A release's bytes depend on these files, so they must never change: render_site() verifies them
+# before rendering (and so before any build, restore or Arena re-render of a frozen version).
+# To change how sites look, add a NEW template version with its own assets and leave these alone.
+FROZEN_SHA256: dict[str, str] = {
+    "site.html.j2": "cd2d6008dd081321bf27acb8379196c8f035aaa5a347cb12545adff1fb747d8f",
+    "site-2.html.j2": "5fe2cd46dde6d5bf3f66102ffd0adae807088012128662c60a363ffd983d45f4",
+    "site.css": "7401d7c1fd8d0be591442525f666099098f2a00be2209445f6ce24f1c822a598",
+    "site-3.html.j2": "5fe2cd46dde6d5bf3f66102ffd0adae807088012128662c60a363ffd983d45f4",
+    "site-3.css": "7401d7c1fd8d0be591442525f666099098f2a00be2209445f6ce24f1c822a598",
+}
 
 
 @dataclass(frozen=True)
@@ -101,10 +124,29 @@ class ReleaseConfigError(SiteConfigError):
     """A release's recorded template/render settings are missing, damaged or unsupported."""
 
 
+def load_assets(version: str) -> tuple[str, bytes]:
+    """(html template name, stylesheet bytes) of a template version, hash-verified if frozen.
+
+    Raises ReleaseConfigError if a frozen asset was modified: rendering would silently produce
+    different bytes for every existing release of that version.
+    """
+    html_name, css_name = TEMPLATE_ASSETS[version]
+    css = (TEMPLATES_DIR / css_name).read_bytes()
+    for name, data in ((html_name, (TEMPLATES_DIR / html_name).read_bytes()), (css_name, css)):
+        expected = FROZEN_SHA256.get(name)
+        if expected is not None and _sha(data) != expected:
+            raise ReleaseConfigError(
+                f"frozen template asset {name!r} was modified (template {version}); frozen "
+                "assets must never change: add a new template version instead"
+            )
+    return html_name, css
+
+
 def require_pinned(manifest: Any, what: str = "release") -> tuple[str, dict[str, Any] | None]:
     """Strict form of `pinned_render` for releases that MUST be well formed (a declared parent,
-    or a built version). `site-1` -> (site-1, None); `site-2` needs a complete mapping
-    `render_config`. Anything else raises: there is deliberately no fallback to today's settings.
+    or a built version). `site-1` -> (site-1, None); `site-2` needs the operator-link pins and
+    `site-3` the full set (links, business_name, price_guess, nothing else). Anything else
+    raises: there is deliberately no fallback to today's settings or to live Business data.
     """
     if not isinstance(manifest, Mapping):
         raise ReleaseConfigError(f"{what} has no readable manifest")
@@ -121,24 +163,51 @@ def require_pinned(manifest: Any, what: str = "release") -> tuple[str, dict[str,
     ):
         raise ReleaseConfigError(f"{what} has a missing or incomplete render_config")
     try:
-        return CURRENT_TEMPLATE_VERSION, normalize_render_config(config)
+        return version, normalize_render_config(config, version)
     except SiteConfigError as exc:
         raise ReleaseConfigError(f"{what} has an invalid render_config: {exc}") from None
 
 
+def release_price(manifest: Any, fallback: Decimal | None) -> Decimal | None:
+    """The price a release shows, for prompts that describe the page being evaluated or edited.
+
+    A site-3 release shows its PINNED price (an invalid pin raises ReleaseConfigError); older
+    releases keep their existing behaviour and use `fallback` (the live Business price)."""
+    if isinstance(manifest, Mapping) and manifest.get("template_version") in FULLY_PINNED_TEMPLATES:
+        _, config = require_pinned(manifest, "release")
+        assert config is not None
+        return pinned_price(config)
+    return fallback
+
+
+def price_source(manifest: Any) -> str:
+    """'pinned' if the release shows a pinned price (site-3), else 'business' (legacy releases
+    show the live Business price). Same rule as `release_price`."""
+    if isinstance(manifest, Mapping) and manifest.get("template_version") in FULLY_PINNED_TEMPLATES:
+        return "pinned"
+    return "business"
+
+
 def inherited_render(
-    parent_manifest: Mapping[str, Any] | None, links: SiteLinks, *, has_parent: bool
+    parent_manifest: Mapping[str, Any] | None,
+    links: SiteLinks,
+    *,
+    has_parent: bool,
+    business_name: str | None = None,
+    price_guess: Decimal | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
     """(template_version, render_config) for a NEW release.
 
-    No parent (initial generation): the current template with today's operator settings.
-    A declared parent: its template version and pinned settings, exactly (a `site-1` parent
-    stays `site-1`; a `site-2` parent passes its own render_config). A parent whose manifest is
-    missing, unreadable, unsupported or incomplete raises ReleaseConfigError: it never falls back
-    to the current template or operator configuration.
+    No parent (initial generation): the current template; its pins are created now from today's
+    operator settings and the given business name and price. A declared parent: its template
+    version and pins, exactly (`site-1` stays `site-1`, `site-2` and `site-3` pass their own
+    render_config; a site-3 child never reads the Business row). A parent whose manifest is
+    missing, unreadable, unsupported or incomplete raises ReleaseConfigError.
     """
     if not has_parent:
-        return CURRENT_TEMPLATE_VERSION, default_render_config(links)
+        return CURRENT_TEMPLATE_VERSION, default_render_config(
+            links, CURRENT_TEMPLATE_VERSION, business_name=business_name, price_guess=price_guess
+        )
     return require_pinned(parent_manifest, "parent release")
 
 
@@ -161,14 +230,22 @@ def render_site(
     version = template_version or TEMPLATE_VERSION
     if version not in SUPPORTED_TEMPLATES:
         raise ValueError(f"unknown template version {version!r}")
+    html_name, css_bytes = load_assets(version)
     pinned: dict[str, Any] | None = None
-    if version == CURRENT_TEMPLATE_VERSION:
+    if version in FULLY_PINNED_TEMPLATES and render_config is None:
+        # Pins are created explicitly (inherited_render) and never defaulted from live data here.
+        raise ReleaseConfigError(f"template {version} requires an explicit render_config")
+    if version in PINNED_TEMPLATES:
         pinned = (
-            normalize_render_config(render_config)
+            normalize_render_config(render_config, version)
             if render_config is not None
-            else default_render_config(links)
+            else default_render_config(
+                links, version, business_name=business_name, price_guess=price_guess
+            )
         )
         links = links_from_render_config(pinned)
+        if version in FULLY_PINNED_TEMPLATES:  # the pins win; live values are never used
+            business_name, price_guess = pinned["business_name"], pinned_price(pinned)
     context = build_site_model(
         content,
         business_name=business_name,
@@ -180,7 +257,7 @@ def render_site(
     chash = content_hash(content, version)
     files = {
         "index.html": render_html(context, version).encode("utf-8"),
-        "styles.css": (TEMPLATES_DIR / CSS_FILE).read_bytes(),
+        "styles.css": css_bytes,
     }
     manifest = build_manifest(files, chash, version, pinned)
     manifest_bytes = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode("utf-8")

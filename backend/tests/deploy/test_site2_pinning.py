@@ -19,7 +19,6 @@ from app.deploy.render import (
     require_pinned,
 )
 from app.deploy.site_model import (
-    CURRENT_TEMPLATE_VERSION,
     WAITLIST_PATH,
     SiteConfigError,
     SiteLinks,
@@ -71,7 +70,7 @@ def test_site1_output_is_byte_identical_to_before_phase_a() -> None:
 
 
 def test_site2_posts_same_origin_and_allows_only_self() -> None:
-    site = build(ON, template_version=CURRENT_TEMPLATE_VERSION)
+    site = build(ON, template_version="site-2")
     html = page(site)
     assert f'action="{WAITLIST_PATH}"' in html and 'method="post"' in html
     assert "form-action &#39;self&#39;" in html and "noventras.biz" not in html
@@ -84,14 +83,14 @@ def test_site2_posts_same_origin_and_allows_only_self() -> None:
 
 
 def test_site2_without_form_has_no_form_and_no_interest_wording() -> None:
-    html = page(build(OFF, template_version=CURRENT_TEMPLATE_VERSION))
+    html = page(build(OFF, template_version="site-2"))
     assert "<form" not in html and "waitlist opens soon" in html
     assert "collects early interest" not in html
     assert "form-action &#39;none&#39;" in html and "mailto:" not in html
 
 
 def test_site2_render_config_beats_current_operator_links() -> None:
-    first = build(ON, template_version=CURRENT_TEMPLATE_VERSION)
+    first = build(ON, template_version="site-2")
     cfg = first.manifest["render_config"]
     # Operator later turns the form and abuse address off: the pinned release is unchanged.
     again = build(OFF, template_version="site-2", render_config=cfg)
@@ -119,15 +118,20 @@ def test_inheritance_keeps_the_parent_template_and_never_migrates() -> None:
     assert pinned_render({}) == (None, None)
 
 
-def test_parentless_initial_generation_uses_current_defaults() -> None:
-    assert inherited_render(None, ON, has_parent=False) == (
-        "site-2",
-        {"waitlist": True, "abuse_email": "abuse@example.in"},
+def test_parentless_initial_generation_creates_site3_pins_from_current_data() -> None:
+    assert inherited_render(
+        None, ON, has_parent=False, business_name="LocalLoop", price_guess=Decimal("149")
+    ) == (
+        "site-3",
+        {
+            "waitlist": True,
+            "abuse_email": "abuse@example.in",
+            "business_name": "LocalLoop",
+            "price_guess": "149.00",
+        },
     )
-    assert inherited_render(None, OFF, has_parent=False) == (
-        "site-2",
-        {"waitlist": False, "abuse_email": None},
-    )
+    version, cfg = inherited_render(None, OFF, has_parent=False, business_name="X Co")
+    assert version == "site-3" and cfg["waitlist"] is False and cfg["price_guess"] is None
 
 
 GOOD_CFG = {"waitlist": True, "abuse_email": None}
@@ -184,6 +188,7 @@ def _sv(status: str, manifest, **kw):  # noqa: ANN001, ANN003, ANN202
         manifest_json=manifest,
         artifact_hash=kw.get("artifact_hash"),
         parent_version=kw.get("parent_version"),
+        template_version=kw.get("template_version"),
     )
 
 
@@ -198,7 +203,8 @@ def test_unbuilt_draft_uses_declared_parent_or_defaults() -> None:
     assert site.manifest["render_config"]["waitlist"] is False  # parent beats operator ON
     legacy = service._render(_sv("draft", {}), BIZ, CLAIM, ctx, build(ON).manifest, has_parent=True)
     assert legacy.manifest["template_version"] == "site-1"
-    first = service._render(_sv("draft", {}), BIZ, CLAIM, ctx)  # parentless: today's defaults
+    # parentless draft stamped site-2 (or unstamped): today's operator defaults
+    first = service._render(_sv("draft", {}, template_version="site-2"), BIZ, CLAIM, ctx)
     assert first.manifest["render_config"]["waitlist"] is True
 
 
@@ -275,11 +281,16 @@ def manifests(sf, bid):  # noqa: ANN001, ANN201
         }
 
 
-def test_new_release_is_site2_with_its_config_recorded(session_factory) -> None:
+def test_new_release_is_site3_with_its_pins_recorded(session_factory) -> None:
     bid = live_with_links(session_factory, ON)
     v1 = manifests(session_factory, bid)[1]
-    assert v1.template_version == "site-2" and v1.manifest_json["template_version"] == "site-2"
-    assert v1.manifest_json["render_config"]["waitlist"] is True
+    assert v1.template_version == "site-3" and v1.manifest_json["template_version"] == "site-3"
+    assert v1.manifest_json["render_config"] == {
+        "waitlist": True,
+        "abuse_email": "abuse@example.in",
+        "business_name": "Tiffo",
+        "price_guess": "1299.00",
+    }
     assert v1.content_hash == v1.manifest_json["content_hash"]
 
 
