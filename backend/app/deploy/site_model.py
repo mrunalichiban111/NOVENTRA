@@ -10,6 +10,7 @@ formatting of money happens here.
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
@@ -18,7 +19,13 @@ from urllib.parse import urlsplit
 from app.llm.content_rules import text_problems
 from app.llm.schemas import WebsiteContent
 
+# `site-1` is the frozen legacy template: render_site() defaults to it so existing releases (and
+# any re-render of them) stay byte-identical. New builds ask for CURRENT_TEMPLATE_VERSION and pin
+# their settings in the manifest's `render_config`, so later config changes cannot alter them.
 TEMPLATE_VERSION = "site-1"
+CURRENT_TEMPLATE_VERSION = "site-2"
+SUPPORTED_TEMPLATES = (TEMPLATE_VERSION, CURRENT_TEMPLATE_VERSION)
+WAITLIST_PATH = "/api/public/waitlist"  # same-origin form target (Caddy proxies it to the API)
 NO_PRICE_NOTE = "Pricing will be shared before launch."
 PRICE_NOTE = "Planned launch price, to be confirmed before launch."
 
@@ -98,12 +105,30 @@ def pricing_view(content: WebsiteContent, price_guess: Decimal | None) -> dict[s
     }
 
 
-def content_hash(content: WebsiteContent) -> str:
+def default_render_config(links: SiteLinks) -> dict[str, Any]:
+    """Settings a brand-new `site-2` release pins: operator toggles read once, at build time."""
+    return {"waitlist": links.waitlist_action is not None, "abuse_email": links.abuse_email}
+
+
+def normalize_render_config(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a pinned render_config (from a manifest). Unknown keys are dropped."""
+    abuse = config.get("abuse_email")
+    if abuse is not None and (not isinstance(abuse, str) or not _EMAIL.fullmatch(abuse)):
+        raise SiteConfigError("pinned abuse_email is not a valid email address")
+    return {"waitlist": bool(config.get("waitlist")), "abuse_email": abuse}
+
+
+def links_from_render_config(config: Mapping[str, Any]) -> SiteLinks:
+    return SiteLinks(WAITLIST_PATH if config["waitlist"] else None, config["abuse_email"])
+
+
+def content_hash(content: WebsiteContent, template_version: str | None = None) -> str:
     """sha256 of canonical content JSON plus the template version (FR-SITE-3 idempotency key)."""
+    version = template_version or TEMPLATE_VERSION
     canonical = json.dumps(
         content.model_dump(mode="json"), sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
-    return hashlib.sha256(f"{TEMPLATE_VERSION}\n{canonical}".encode()).hexdigest()
+    return hashlib.sha256(f"{version}\n{canonical}".encode()).hexdigest()
 
 
 def _check_name(business_name: str) -> str:
@@ -122,13 +147,22 @@ def build_site_model(
     host: str,
     price_guess: Decimal | None,
     links: SiteLinks,
+    template_version: str | None = None,
 ) -> dict[str, Any]:
-    """Plain dict/list/str context for the sandboxed template (no objects with methods)."""
+    """Plain dict/list/str context for the sandboxed template (no objects with methods).
+
+    For `site-2`, `links` must already be the pinned render_config links: the form posts to the
+    same origin, so CSP allows form-action 'self' (and 'none' when there is no form).
+    """
+    version = template_version or TEMPLATE_VERSION
     data = content.model_dump(mode="json")
     data.pop("pricing")
     if not _HOST.fullmatch(host):
         raise ValueError("host must be a lowercase DNS name")
-    form_src = links.form_origin or "'none'"
+    if version == CURRENT_TEMPLATE_VERSION:
+        form_src = "'self'" if links.waitlist_action else "'none'"
+    else:
+        form_src = links.form_origin or "'none'"
     csp = (
         "default-src 'none'; style-src 'self'; img-src 'self' data:; "
         f"form-action {form_src}; base-uri 'none'"
@@ -142,5 +176,6 @@ def build_site_model(
         "pricing": pricing_view(content, price_guess),
         "waitlist_action": links.waitlist_action,
         "abuse_email": links.abuse_email,
-        "template_version": TEMPLATE_VERSION,
+        "collects_interest": links.waitlist_action is not None,
+        "template_version": version,
     }

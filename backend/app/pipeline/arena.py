@@ -34,7 +34,7 @@ from app import config
 from app.agents import personas as agent
 from app.agents.premortem import RunLLM
 from app.deploy import service
-from app.deploy.render import render_site
+from app.deploy.render import pinned_render, render_site
 from app.deploy.site_model import site_links
 from app.deploy.visible_text import extract_visible_text, page_text
 from app.finance.scoring import RUBRIC_VERSION, demand_score, display_score
@@ -388,9 +388,11 @@ def release_html(session: Session, business: Business, sv: SiteVersion) -> str:
         claim = service.load_claim(session, business)
         content = WebsiteContent.model_validate(sv.content_json)
         links = site_links(config.WAITLIST_POST_URL, config.ABUSE_REPORT_EMAIL)
+        template_version, render_config = pinned_render(sv.manifest_json)  # the release's own
         site = render_site(
             content, business_name=claim.name, host=claim.host,
             price_guess=business.price_guess, links=links,
+            template_version=template_version, render_config=render_config,
         )  # fmt: skip
     except Exception as exc:
         raise ReleaseUnavailable(f"Release v{sv.version} could not be rendered: {exc}") from exc

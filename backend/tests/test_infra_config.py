@@ -78,3 +78,19 @@ def test_deployment_is_off_by_default_and_secrets_have_no_defaults() -> None:
 def test_production_caddyfile_is_unchanged_by_m4b() -> None:
     text = (ROOT / "infra" / "Caddyfile").read_text()
     assert "on_demand" not in text and "/srv/sites" not in text and "internal" not in text
+
+
+def test_caddy_proxies_only_the_two_waitlist_paths_and_keeps_tls_protections() -> None:
+    text = (ROOT / "infra" / "Caddyfile").read_text()
+    # Generated sites may post only to themselves; nothing allows 'none' or another origin.
+    assert "form-action 'self'" in text and "form-action 'none'" not in text
+    site = text.split("https:// {", 1)[1]
+    assert site.count("path /api/public/waitlist\n") == 1
+    assert site.count("path /api/public/waitlist/thanks\n") == 1
+    assert "/api/*" not in site and "path /api/public/contact" not in site
+    assert "method POST" in site and "method GET HEAD" in site
+    assert "max_size 8KB" in site
+    # The on-demand TLS ask endpoint stays token-protected and internal.
+    assert "permission http http://127.0.0.1:2020/internal/sites/tls-allowed" in text
+    assert 'header_up Authorization "Bearer {env.INTERNAL_TLS_ASK_TOKEN}"' in text
+    assert "bind 127.0.0.1" in text and "@noventra host *.noventras.biz" in text

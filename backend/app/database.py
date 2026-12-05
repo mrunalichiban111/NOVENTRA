@@ -5,7 +5,12 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import DATABASE_URL
 
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+# hide_parameters keeps bound values (e.g. a waitlist email) out of the text of SQLAlchemy errors,
+# so default tracebacks and log lines do not include them. It does NOT remove them from the
+# exception object (`exc.params` still holds them in memory), from database server logs, or
+# from tools that read exception attributes, such as error trackers. Do not log `exc.params`.
+ENGINE_OPTIONS = {"pool_pre_ping": True, "hide_parameters": True}
+engine = create_engine(DATABASE_URL, **ENGINE_OPTIONS)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 

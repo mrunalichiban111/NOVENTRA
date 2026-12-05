@@ -38,8 +38,14 @@ from app.agents.site_content import generate_site_content
 from app.deploy.health import acceptable_for_live
 from app.deploy.hosts import HostError, validate_host
 from app.deploy.providers import DeployProvider, DeploySettings, get_provider
-from app.deploy.render import RenderedSite, render_site
-from app.deploy.site_model import TEMPLATE_VERSION, SiteLinks, content_hash
+from app.deploy.render import (
+    ReleaseConfigError,
+    RenderedSite,
+    inherited_render,
+    render_site,
+    require_pinned,
+)
+from app.deploy.site_model import CURRENT_TEMPLATE_VERSION, SiteLinks, content_hash
 from app.llm.schemas import WebsiteContent
 from app.models import (
     SITE_OPEN_STATUSES,
@@ -222,7 +228,7 @@ def _start_generation(
                 version=(last or 0) + 1,
                 status=V.GENERATING,
                 host=claim.host,
-                template_version=TEMPLATE_VERSION,
+                template_version=CURRENT_TEMPLATE_VERSION,
                 parent_version=parent.version if parent else None,
                 generation_run_id=run_id,
                 generation_attempt=1,
@@ -308,7 +314,7 @@ def _generate(
         if row.status != V.GENERATING or row.generation_run_id != run_id:
             raise status.StaleState(f"site v{row.version} is no longer ours to fill")
         row.content_json = content.model_dump(mode="json")
-        row.content_hash = content_hash(content)
+        row.content_hash = content_hash(content, CURRENT_TEMPLATE_VERSION)
         row.status = V.DRAFT
         row.error = None
         _audit(
@@ -327,21 +333,70 @@ def _generate(
 # --- step 2: build -------------------------------------------------------------------------
 
 
-def _render(sv: SiteVersion, business: Business, claim: Claim, ctx: DeployContext) -> RenderedSite:
+def _render(
+    sv: SiteVersion,
+    business: Business,
+    claim: Claim,
+    ctx: DeployContext,
+    parent_manifest: dict | None = None,
+    *,
+    has_parent: bool = False,
+) -> RenderedSite:
+    """Render a version, keyed on its persisted lifecycle status.
+
+    `draft` is the only unbuilt state (artifact_hash/manifest_json are written together with
+    status `built`, in one transaction, and never cleared): it inherits from its declared parent
+    (`has_parent`, strictly) or, with no parent, starts on the current template and settings. Any
+    other content-bearing status is a BUILT release: it re-renders from the template and
+    render_config in its own manifest, and a missing, damaged, unsupported or incomplete manifest
+    fails closed. A damaged built release is never treated as unbuilt.
+    """
+    if sv.status in (V.GENERATING, V.ABANDONED) or sv.content_json is None:
+        raise DeployInputError(f"Site v{sv.version} has no content to render.")
     content = WebsiteContent.model_validate(sv.content_json)
+    try:
+        if sv.status == V.DRAFT:
+            if sv.artifact_hash or sv.manifest_json:
+                raise DeployInputError(
+                    f"Site v{sv.version} is a draft but already records build artifacts."
+                )
+            template_version, render_config = inherited_render(
+                parent_manifest, ctx.links, has_parent=has_parent
+            )
+        else:
+            template_version, render_config = require_pinned(
+                sv.manifest_json, f"site v{sv.version}"
+            )
+    except ReleaseConfigError as exc:
+        raise DeployInputError(str(exc)) from None
     return render_site(
         content,
         business_name=claim.name,
         host=claim.host,
         price_guess=business.price_guess,
         links=ctx.links,
+        template_version=template_version,
+        render_config=render_config,
     )
 
 
 def _build(
     session: Session, business: Business, claim: Claim, ctx: DeployContext, sv: SiteVersion
 ) -> None:
-    site = _render(sv, business, claim, ctx)
+    parent_manifest = None
+    has_parent = sv.parent_version is not None
+    if has_parent:
+        parent = session.scalar(
+            select(SiteVersion).where(
+                SiteVersion.business_id == business.id, SiteVersion.version == sv.parent_version
+            )
+        )
+        if parent is None:
+            raise DeployInputError(
+                f"Site v{sv.version} declares parent v{sv.parent_version}, which does not exist."
+            )
+        parent_manifest = parent.manifest_json
+    site = _render(sv, business, claim, ctx, parent_manifest, has_parent=has_parent)
     ref = ctx.provider.publish(claim.host, sv.version, site)
     version_id = sv.id
 
@@ -351,7 +406,8 @@ def _build(
             raise status.StaleState(f"site v{row.version} is {row.status}, expected draft")
         row.artifact_hash = site.artifact_hash
         row.manifest_json = site.manifest
-        row.template_version = TEMPLATE_VERSION
+        row.template_version = site.manifest["template_version"]
+        row.content_hash = site.content_hash
         row.path = f"{claim.host}/releases/v{row.version}"
         row.status = V.BUILT
         _audit(

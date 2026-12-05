@@ -31,8 +31,7 @@ from app.agents import improvement as rewrite_agent
 from app.agents.premortem import RunLLM
 from app.deploy import service
 from app.deploy.providers import DeployProvider
-from app.deploy.render import render_site
-from app.deploy.site_model import TEMPLATE_VERSION, content_hash
+from app.deploy.render import inherited_render, render_site
 from app.deploy.visible_text import extract_visible_text
 from app.finance.scoring import ComparableKey, comparable
 from app.llm.schemas import WebsiteContent
@@ -733,9 +732,15 @@ def build_draft(session: Session, attempt: ImprovementAttempt, deps: Deps, worke
     new_content = apply_items(live.content_json, approved)
     claim = service.load_claim(session, business)
     ctx = deps.context()
+    # The draft keeps the live release's template version and pinned settings (never migrates);
+    # a live release with a damaged manifest raises here, before anything is published or stored.
+    template_version, render_config = inherited_render(
+        live.manifest_json, ctx.links, has_parent=True
+    )
     site = render_site(
         new_content, business_name=claim.name, host=claim.host,
         price_guess=business.price_guess, links=ctx.links,
+        template_version=template_version, render_config=render_config,
     )  # fmt: skip
     hidden = invisible_items(site.files["index.html"].decode("utf-8"), approved)
     if hidden:  # never evaluate a draft whose approved edits a visitor cannot see
@@ -754,11 +759,11 @@ def build_draft(session: Session, attempt: ImprovementAttempt, deps: Deps, worke
         business_id=business.id,
         version=next_version,
         content_json=new_content.model_dump(mode="json"),
-        content_hash=content_hash(new_content),
+        content_hash=site.content_hash,
         status=V.BUILT,
         parent_version=live.version,
         host=claim.host,
-        template_version=TEMPLATE_VERSION,
+        template_version=site.manifest["template_version"],
         artifact_hash=site.artifact_hash,
         manifest_json=site.manifest,
         path=f"{claim.host}/releases/v{next_version}",

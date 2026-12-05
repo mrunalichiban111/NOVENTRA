@@ -37,6 +37,16 @@ curl -s localhost:8000/api/businesses/<uuid>
 ```
 Errors: `404 {"detail":"Business <id> not found"}`, `422` for a malformed id.
 
+## POST /public/waitlist  (generated sites, FR-SITE-7)
+Form-encoded (`email`, honeypot `website`), posted by a generated site to its OWN origin; Caddy
+proxies exactly `POST /api/public/waitlist` and `GET /api/public/waitlist/thanks` from each
+`*.<BASE_DOMAIN>` host to the API and keeps the Host header. The business is identified only from
+the validated Host header (never a form field); the site must be LIVE. Success, a filled
+honeypot and a duplicate email all answer `303` to the constant `/api/public/waitlist/thanks`.
+Errors: 400 bad email, 403 foreign Origin, 404 unknown host, 413/415 body, 429 per-IP
+(in-process, best-effort), per-site hourly limit or full list (`WAITLIST_*` in `.env.example`).
+Signups belong to the business, not a site version. Only the email is stored.
+
 ## POST /public/contact
 
 The public contact form accepts `name` (1-100 characters), `email`, `message` (10-2000

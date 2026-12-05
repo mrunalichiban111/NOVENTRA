@@ -90,3 +90,9 @@ INTERNAL_TLS_ASK_TOKEN = os.environ.get("INTERNAL_TLS_ASK_TOKEN", "")
 FIXTURES_DIR = os.environ.get("FIXTURES_DIR") or os.path.join(
     os.path.dirname(__file__), "..", "..", "fixtures"
 )
+
+# Public waitlist (FR-SITE-7). Per-IP limiting is in-process and best-effort (one API process);
+# the per-site hourly limit and the total cap are enforced in Postgres.
+WAITLIST_CAP_PER_SITE = int(os.environ.get("WAITLIST_CAP_PER_SITE") or "1000")
+WAITLIST_SITE_PER_HOUR = int(os.environ.get("WAITLIST_SITE_PER_HOUR") or "100")
+WAITLIST_IP_PER_HOUR = int(os.environ.get("WAITLIST_IP_PER_HOUR") or "10")
