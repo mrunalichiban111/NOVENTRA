@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError, retryBusiness } from "@/lib/api";
 import { getNames } from "@/lib/names-api";
 import { getDeployments, getSite, requestDeploy, type Deployment, type Site } from "@/lib/sites-api";
+import { deployView } from "@/lib/deploy-state";
 import { websiteMode } from "@/lib/stages";
 import { Notice, PageHeader } from "../Page";
 import ui from "../ui.module.css";
@@ -12,31 +13,33 @@ import { useWorkspace } from "../workspace/WorkspaceProvider";
 import DeployProgress from "./DeployProgress";
 import ReleaseHistory from "./ReleaseHistory";
 import SitePreview from "./SitePreview";
-import VerificationBadge, { levelContradictsReachability, reachabilityText, verificationText } from "./VerificationBadge";
+import VerificationBadge, { reachabilityText, verificationText } from "./VerificationBadge";
 import styles from "./website.module.css";
 
+// The business PIPELINE stage only. It says nothing about whether the latest release is live or
+// verified: that comes from deployView (lib/deploy-state).
 const STATUS_LABEL: Record<string, string> = {
-  DOMAIN_PENDING: "Name claimed, ready to deploy",
+  DOMAIN_PENDING: "Name claimed",
   DEPLOYING: "Deploying",
-  // "Live" here is NOVENTRA's pipeline status, not proof of a public website: the Verification
-  // section says how far the release was actually verified.
-  LIVE: "Marked live (see Verification)",
-  TESTING: "Marked live, testing",
-  IMPROVING: "Marked live, improving",
+  LIVE: "Launch stage complete",
+  TESTING: "Testing with simulated customers",
+  IMPROVING: "Improving",
   DONE: "Done",
   FAILED: "Failed",
 };
 
-type Notice = { tone: "info" | "error"; title: string; text: string; namesLink?: boolean };
-type Availability = "unconfirmed" | "not_enabled" | "accepted";
+// Request errors only. A notice belongs to the business status it was raised in and disappears
+// when the status moves on, so it can never sit beside a different deployment state.
+type Notice = { tone: "error"; title: string; text: string; namesLink?: boolean; forStatus: string | null };
+type Availability = "unconfirmed" | "not_enabled";
 
 // Turns a failed deploy request into honest copy. Nothing here retries: the founder must press
 // the button again.
-function describeDeployError(e: unknown): { notice: Notice; notEnabled: boolean } {
+function describeDeployError(e: unknown, forStatus: string | null): { notice: Notice; notEnabled: boolean } {
   const message = e instanceof Error ? e.message : "The request failed.";
   const code = e instanceof ApiError ? e.code : null;
   const status = e instanceof ApiError ? e.status : null;
-  const err = (title: string, text: string, namesLink = false): Notice => ({ tone: "error", title, text, namesLink });
+  const err = (title: string, text: string, namesLink = false): Notice => ({ tone: "error", title, text, namesLink, forStatus });
   if (code === "deploy_not_configured") {
     return {
       notEnabled: true,
@@ -72,23 +75,6 @@ function failedElsewhere(stage: string | null): string {
     return "Your launch failed while a name was being claimed. Review it in the Naming Studio.";
   }
   return "This business failed outside website deployment. Review it on the Assessment page.";
-}
-
-// One honest sentence for a business NOVENTRA has marked live, driven by what verification found.
-function liveSentence(site: Site | null, loaded: boolean): string {
-  if (!loaded) return "This business is marked live. Loading the release details…";
-  if (!site || site.live_version === null) {
-    return "This business is marked live, but the server reports no deployed release. The data may be out of date.";
-  }
-  const v = `Version ${site.live_version}`;
-  const level = site.verification_level;
-  if (levelContradictsReachability(level, site.publicly_reachable)) {
-    return `${v} is marked live, but the server's verification data is inconsistent. It is not treated as a public site.`;
-  }
-  if (level === "public") return `${v} is live and verified as publicly reachable.`;
-  if (level === "local") return `${v} is marked live after local verification only. It has not been confirmed reachable from the internet.`;
-  if (level === "simulated") return `${v} is marked live after a simulated deployment. Nothing real was published.`;
-  return `${v} is marked live, but it has no recorded verification. It is not confirmed publicly reachable.`;
 }
 
 export default function WebsiteStudio() {
@@ -143,17 +129,14 @@ export default function WebsiteStudio() {
     setBusy("deploy");
     setNotice(null);
     try {
-      const out = await requestDeploy(id);
-      setAvailability("accepted");
-      setNotice(
-        out.changed
-          ? { tone: "info", title: "Deployment request accepted. Not deployed yet.", text: "Accepted means queued for a worker. Your site is not live until generation, publishing and verification finish, and this page will show the result." }
-          : { tone: "info", title: "Already in progress or live", text: "Nothing new was started; this business is already deploying or live." },
-      );
+      // Acceptance is not a state to display: the refreshed business status drives the page
+      // (Queued, Generating, ...), so there is no "accepted" message to contradict it.
+      await requestDeploy(id);
+      setAvailability("unconfirmed");
       await refresh();
       launchRef.current?.focus();
     } catch (e) {
-      const d = describeDeployError(e);
+      const d = describeDeployError(e, status);
       if (d.notEnabled) setAvailability("not_enabled");
       setNotice(d.notice);
       if (e instanceof ApiError && e.code === "not_eligible") void refresh();
@@ -169,7 +152,7 @@ export default function WebsiteStudio() {
       update(await retryBusiness(id));
       launchRef.current?.focus();
     } catch (e) {
-      setNotice({ tone: "error", title: "Retry was not accepted", text: e instanceof Error ? e.message : "Retry failed." });
+      setNotice({ tone: "error", title: "Retry was not accepted", text: e instanceof Error ? e.message : "Retry failed.", forStatus: status });
     } finally {
       setBusy(null);
     }
@@ -213,21 +196,19 @@ export default function WebsiteStudio() {
 
   const host = business.domain;
   const failed = status === "FAILED";
-  const hasLive = site !== null && site.live_version !== null;
+  // Everything below reads this one derived state, so the header, banner, verification and
+  // version information cannot disagree.
+  const view = deployView({ business, site, deployments, loaded });
+  const v = view.verification;
   // site.status is a copy of the business status taken when /site was read. If they differ the
   // site data predates the latest poll and will be refetched, so say so instead of mixing them.
   const stale = site !== null && site.status !== business.status;
-  const noLiveText =
-    status === "DEPLOYING" ? "Unknown until the deployment finishes."
-    : failed ? "Nothing was deployed, so nothing is verified."
-    : "Nothing is deployed yet.";
   const remaining = Math.max(0, business.pipeline.max_attempts - business.pipeline.attempts);
-  const liveLike = status === "LIVE" || status === "TESTING" || status === "IMPROVING" || status === "DONE";
-  const latestFailure = [...deployments].filter((d) => d.error).sort((a, b) => b.started_at.localeCompare(a.started_at))[0];
-  const availabilityText =
-    availability === "not_enabled" ? "Not enabled in this environment"
-    : availability === "accepted" ? "The server accepted a request (accepted is not complete)"
-    : "Unconfirmed. The server reports this only when you start a deployment";
+  const shownNotice = notice && notice.forStatus === status ? notice : null;
+  const deploymentFact =
+    view.phase === "ready" && availability === "not_enabled" ? "Not enabled in this environment" : view.label;
+  const hasVerification = v.kind === "current" || v.kind === "earlier";
+  const progressing = ["queued", "generating", "publishing", "verifying"].includes(view.phase);
 
   return (
     <div>
@@ -237,11 +218,13 @@ export default function WebsiteStudio() {
         {claimedName && <p className={styles.siteHost}>{host}</p>}
         <dl className={styles.facts}>
           <div><dt>Business status</dt><dd>{STATUS_LABEL[business.status] ?? business.status}</dd></div>
-          <div><dt>Deployment</dt><dd>{availabilityText}</dd></div>
+          <div><dt>Deployment</dt><dd>{deploymentFact}</dd></div>
           <div>
-            <dt>Verification</dt>
+            <dt>{v.kind === "earlier" ? "Earlier release" : "Verification"}</dt>
             <dd>
-              {site && site.live_version !== null ? <VerificationBadge level={site.verification_level} /> : "Not verified yet"}
+              {hasVerification
+                ? <><VerificationBadge level={v.level} />{v.kind === "earlier" && <span className={ui.muted}> Version {v.version}</span>}</>
+                : view.phase === "unknown" || v.kind === "inconsistent" ? "Unconfirmed" : "Not verified yet"}
             </dd>
           </div>
         </dl>
@@ -271,10 +254,11 @@ export default function WebsiteStudio() {
           </>
         )}
 
-        {status === "DEPLOYING" && <DeployProgress business={business} site={site} deployments={deployments} />}
+        {status === "DEPLOYING" && <DeployProgress business={business} view={view} site={site} deployments={deployments} />}
 
-        {liveLike && (
-          <Notice tone="success" title="Your website is live"><span className={styles.liveLine}>{liveSentence(site, loaded)}</span></Notice>
+        {/* The single deployment banner. Progress phases show the DeployProgress panel instead. */}
+        {view.banner && view.phase !== "failed" && (
+          <Notice tone={view.banner.tone} title={view.banner.title}><span className={styles.liveLine}>{view.banner.text}</span></Notice>
         )}
 
         {failed && business.pipeline.failed_stage !== "DEPLOYING" && (
@@ -293,11 +277,11 @@ export default function WebsiteStudio() {
 
         {failed && business.pipeline.failed_stage === "DEPLOYING" && (
           <>
-            <Notice tone="error" title="Deployment failed">
-              {business.pipeline.last_error ?? latestFailure?.error ?? "The deployment failed."}
-            </Notice>
+            {view.banner && <Notice tone={view.banner.tone} title={view.banner.title}>{view.banner.text}</Notice>}
             <p className={ui.muted} style={{ marginTop: 8 }}>
-              The previous release, if there was one, stays in place, and your claimed name is unchanged.
+              {v.kind === "earlier"
+                ? `Version ${v.version}, the earlier release, stays in place. It is not a result of this failed deployment. Your claimed name is unchanged.`
+                : "No release went live, and your claimed name is unchanged."}
             </p>
             <p className={ui.small + " " + ui.muted} style={{ marginTop: 8, maxWidth: 620 }}>
               {remaining === 0
@@ -324,11 +308,11 @@ export default function WebsiteStudio() {
           </>
         )}
 
-        {notice && (
-          <div className={notice.tone === "error" ? styles.noticeError : styles.noticeInfo} role={notice.tone === "error" ? "alert" : "status"}>
-            <p className={styles.noticeTitle}>{notice.title}</p>
-            <p>{notice.text}</p>
-            {notice.namesLink && <p><Link href={`/b/${id}/names`} className={styles.inlineLink}>Go to Naming Studio</Link></p>}
+        {shownNotice && (
+          <div className={styles.noticeError} role="alert">
+            <p className={styles.noticeTitle}>{shownNotice.title}</p>
+            <p>{shownNotice.text}</p>
+            {shownNotice.namesLink && <p><Link href={`/b/${id}/names`} className={styles.inlineLink}>Go to Naming Studio</Link></p>}
           </div>
         )}
       </section>
@@ -338,21 +322,28 @@ export default function WebsiteStudio() {
         {stale && <p className={ui.small + " " + ui.muted} role="status">Refreshing release details…</p>}
         <dl className={styles.verify}>
           <div>
-            <dt>Verification level</dt>
+            <dt>{v.kind === "earlier" ? "Earlier release verification" : "Verification level"}</dt>
             <dd>
-              <VerificationBadge level={hasLive ? site.verification_level : null} />
-              <span className={ui.muted}> {hasLive ? verificationText(site.verification_level) : noLiveText}</span>
+              <VerificationBadge level={hasVerification ? v.level : null} />
+              <span className={ui.muted}> {hasVerification && v.kind === "current" ? verificationText(v.level) : v.text}</span>
             </dd>
           </div>
           <div>
             <dt>Publicly reachable</dt>
-            <dd>{hasLive ? reachabilityText(site.verification_level, site.publicly_reachable) : noLiveText}</dd>
+            <dd>
+              {v.kind === "current" ? reachabilityText(v.level, v.reachable)
+                : v.kind === "earlier" ? `Only the earlier release (version ${v.version}) was checked. ${reachabilityText(v.level, v.reachable)}`
+                : "Not confirmed."}
+            </dd>
           </div>
           <div>
-            <dt>Live version</dt>
+            <dt>{view.currentVersion !== null ? "Live version" : "Serving version"}</dt>
             <dd>
-              {hasLive ? `Version ${site.live_version}` : "None"}
-              {hasLive && failed && <span className={ui.muted}> (the earlier release still in place; the latest deployment failed)</span>}
+              {view.currentVersion !== null ? `Version ${view.currentVersion}`
+                : v.kind === "earlier" ? `Version ${v.version}`
+                : "None"}
+              {v.kind === "earlier" && view.phase === "failed" && <span className={ui.muted}> (earlier release still in place; the latest deployment failed{view.pendingVersion !== null ? `: version ${view.pendingVersion}` : ""})</span>}
+              {v.kind === "earlier" && progressing && <span className={ui.muted}> (earlier release still in place; {view.pendingVersion !== null ? `version ${view.pendingVersion} is` : "a newer release is"} not live yet)</span>}
             </dd>
           </div>
         </dl>
@@ -360,7 +351,7 @@ export default function WebsiteStudio() {
 
       <section className={styles.section} aria-labelledby="preview-h">
         <h2 id="preview-h" className={ui.h2}>Preview</h2>
-        <SitePreview site={site} host={host} status={business.status} notEnabled={availability === "not_enabled"} />
+        <SitePreview site={site} host={host} phase={view.phase} notEnabled={availability === "not_enabled"} />
       </section>
 
       <section className={styles.section} aria-labelledby="history-h">

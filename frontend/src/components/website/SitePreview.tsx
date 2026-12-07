@@ -1,6 +1,6 @@
 import ui from "../ui.module.css";
 import type { Site } from "@/lib/sites-api";
-import { levelContradictsReachability } from "./VerificationBadge";
+import { levelContradictsReachability, type DeployPhase } from "@/lib/deploy-state";
 import styles from "./website.module.css";
 
 // The backend has no preview endpoint, so the only real preview is the public site itself. A
@@ -37,21 +37,21 @@ const URL_PROBLEM: Record<string, string> = {
 interface Props {
   site: Site | null;
   host: string | null; // the claimed subdomain (business.domain)
-  status: string; // the business status
+  phase: DeployPhase; // the derived deployment phase (lib/deploy-state)
   notEnabled: boolean; // a deploy request in this session was refused as not configured
 }
 
 interface Unavailable { title: string; text: string }
 
-function explain({ site, status, notEnabled }: Props, check: UrlCheck): Unavailable {
+function explain({ site, phase, notEnabled }: Props, check: UrlCheck): Unavailable {
   const level = site?.verification_level ?? null;
   const live = site !== null && site.live_version !== null;
   const mismatch = live && site !== null && levelContradictsReachability(level, site.publicly_reachable);
 
-  if (status === "DEPLOYING") {
+  if (phase === "queued" || phase === "generating" || phase === "publishing" || phase === "verifying") {
     return { title: "Deployment in progress", text: "A preview can only appear after the new release finishes and is verified as publicly reachable. Nothing is shown in the meantime." };
   }
-  if (status === "FAILED") {
+  if (phase === "failed") {
     return {
       title: "Deployment failed",
       text: live
@@ -80,11 +80,14 @@ function explain({ site, status, notEnabled }: Props, check: UrlCheck): Unavaila
 
 export default function SitePreview(props: Props) {
   const { site, host } = props;
+  // An unconfirmed (stale or contradictory) state never offers a preview.
   const eligible =
+    props.phase !== "unknown" &&
     site !== null &&
     site.live_version !== null &&
     site.publicly_reachable &&
     !levelContradictsReachability(site.verification_level, site.publicly_reachable);
+  const inProgress = ["queued", "generating", "publishing", "verifying"].includes(props.phase);
   const check = eligible ? checkUrl(site.url, host, site.host) : ({ ok: false, why: "missing" } as UrlCheck);
 
   if (!eligible || !check.ok) {
@@ -101,8 +104,8 @@ export default function SitePreview(props: Props) {
     <div>
       <p className={ui.small + " " + ui.muted}>
         Version {site.live_version} · verified publicly reachable
-        {props.status === "DEPLOYING" && " · a newer deployment is in progress"}
-        {props.status === "FAILED" && " · the latest deployment failed; this is the earlier release"}
+        {inProgress && " · a newer deployment is in progress"}
+        {props.phase === "failed" && " · the latest deployment failed; this is the earlier release"}
       </p>
       <p>
         <a className={styles.siteLink} href={check.href} target="_blank" rel="noopener noreferrer">

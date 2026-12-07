@@ -1,19 +1,21 @@
 import type { Business } from "@/lib/api";
+import type { DeployView } from "@/lib/deploy-state";
 import type { Deployment, Site } from "@/lib/sites-api";
 import ui from "../ui.module.css";
 import { attemptStatusLabel, versionStatusLabel } from "./format";
 import styles from "./website.module.css";
 
-// Shown while the business is DEPLOYING. The API gives no stage detail or percentage, so this
-// reports only what it does give: whether a worker holds the job, and the literal status of the
-// newest release and the newest deployment attempt. It never says the site is live: that is only
-// true once the business leaves DEPLOYING, and even then verification decides how far.
+// Shown while the business is DEPLOYING. The stage label and sentence come from deployView
+// (lib/deploy-state); this adds the literal status of the newest release and deployment attempt.
+// It never says the site is live.
 export default function DeployProgress({
   business,
+  view,
   site,
   deployments,
 }: {
   business: Business;
+  view: DeployView;
   site: Site | null;
   deployments: Deployment[];
 }) {
@@ -25,13 +27,9 @@ export default function DeployProgress({
     <div className={styles.progress} role="status" aria-live="polite" aria-busy="true">
       <span className={styles.spinner} aria-hidden="true" />
       <div>
-        <p className={styles.progressTitle}>Deployment in progress</p>
+        <p className={styles.progressTitle}>{view.label}</p>
         <p className={ui.muted}>
-          {business.pipeline.in_progress
-            ? "A worker is running your deployment."
-            : "Your request was accepted and is queued for a worker."}{" "}
-          Accepted means queued, not deployed: nothing is live until the deployment finishes and is verified.
-          This page updates automatically, and no completion percentage is available.
+          {view.description} This page updates automatically, and no completion percentage is available.
         </p>
         {business.domain && <p className={ui.small}>Target address: <strong>{business.domain}</strong></p>}
         <ul className={styles.serverRecord} aria-label="What the server has recorded so far">

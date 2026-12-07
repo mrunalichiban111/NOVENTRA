@@ -27,7 +27,7 @@ const stages = [
     number: "04",
     label: "EVALUATE",
     title: "Learn how the market might respond.",
-    text: "Simulated customer persona evaluation is coming soon, giving you another lens on the launch.",
+    text: "Test your live page against a panel of simulated customers, then improve the weak sections and keep the better version.",
   },
 ];
 
@@ -39,7 +39,7 @@ const capabilities = [
   ["Domain availability checks", "Check promising domains without making a purchase or commitment."],
   ["Static website generation", "Create a focused, responsive launch page from structured business content."],
   ["Website deployment", "Put a validated concept in front of real people with a versioned static release."],
-  ["Simulated persona evaluation", "Coming soon: test the page with a reusable panel of simulated customers."],
+  ["Simulated persona evaluation", "Evaluate your website using a reusable panel of simulated customers. Identify objections, understand friction, and measure changes across versions."],
 ];
 
 const delay = (ms: number) => ({ "--d": `${ms}ms` }) as CSSProperties;

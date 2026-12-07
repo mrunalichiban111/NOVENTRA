@@ -32,7 +32,4 @@ export function reachabilityText(level: string | null, reachable: boolean): stri
   return "Not confirmed.";
 }
 
-// The API only sets publicly_reachable for `public` verification. Any other combination is
-// contradictory data, and the UI refuses to treat it as a public site.
-export const levelContradictsReachability = (level: string | null, reachable: boolean): boolean =>
-  (reachable && level !== "public") || (!reachable && level === "public");
+export { levelContradictsReachability } from "@/lib/deploy-state";
