@@ -93,6 +93,20 @@ the capability, as above. Algorithm and weights: `docs/names.md`.
 
 DOMAIN_PENDING is a pause stage until a deploy request: `next_stage` is `null`.
 
+## Waitlist analytics (FR-PR-6, counts only; no CSV or email list)
+
+- `GET /api/businesses/{id}/waitlist/stats` (rate limited, same per-IP limiter as other
+  business routes). Aggregate counts only; never emails or other personal data.
+  ```json
+  {"business_id": "<uuid>", "total_signups": 24, "signups_last_7_days": 8, "signups_last_30_days": 17}
+  ```
+  Counts are unique signups (the database enforces one per business and email), scoped by
+  `business_id`, computed with one SQL aggregate. Windows are UTC against `created_at`, and the
+  lower boundary is inclusive (`created_at >= now - 7 days`). No signups gives zeros.
+  Errors: `404 not_found` (`{"detail": {"code", "message"}}`), `429` when rate limited.
+- Access: the unguessable business UUID is the only capability, like every other business
+  route. There is no founder login, so this is NOT authenticated founder-only access.
+
 ## Site deployment (M4B: FR-SITE-1..6)
 
 Architecture, verification levels and configuration: `docs/deploy.md`. Errors use

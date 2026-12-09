@@ -72,3 +72,14 @@ export const getDeployments = async (id: string): Promise<Deployments> => {
 // A write: only ever called from an explicit user click, never retried automatically.
 export const requestDeploy = (id: string) =>
   request<DeployRequested>(`${base(id)}/deploy`, { method: "POST" });
+
+// Aggregate waitlist counts only (no emails). Windows are UTC. Mirrors WaitlistStats in
+// backend/app/api/schemas.py.
+export interface WaitlistStats {
+  business_id: string;
+  total_signups: number;
+  signups_last_7_days: number;
+  signups_last_30_days: number;
+}
+
+export const getWaitlistStats = (id: string) => request<WaitlistStats>(`${base(id)}/waitlist/stats`);

@@ -275,6 +275,15 @@ class SiteVersionOut(BaseModel):
     created_at: datetime
 
 
+class WaitlistStats(BaseModel):
+    """Aggregate counts only (no emails). Windows are UTC, lower boundary inclusive."""
+
+    business_id: uuid.UUID
+    total_signups: int
+    signups_last_7_days: int
+    signups_last_30_days: int
+
+
 class SiteOut(BaseModel):
     business_id: uuid.UUID
     status: str

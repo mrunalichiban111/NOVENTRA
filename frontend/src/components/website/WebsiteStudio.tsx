@@ -13,6 +13,7 @@ import { useWorkspace } from "../workspace/WorkspaceProvider";
 import DeployProgress from "./DeployProgress";
 import ReleaseHistory from "./ReleaseHistory";
 import SitePreview from "./SitePreview";
+import WaitlistAnalytics from "./WaitlistAnalytics";
 import VerificationBadge, { reachabilityText, verificationText } from "./VerificationBadge";
 import styles from "./website.module.css";
 
@@ -353,6 +354,8 @@ export default function WebsiteStudio() {
         <h2 id="preview-h" className={ui.h2}>Preview</h2>
         <SitePreview site={site} host={host} phase={view.phase} notEnabled={availability === "not_enabled"} />
       </section>
+
+      <WaitlistAnalytics id={id} />
 
       <section className={styles.section} aria-labelledby="history-h">
         <h2 id="history-h" className={ui.h2}>Release history</h2>

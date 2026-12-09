@@ -62,3 +62,9 @@
   .frame { height: 320px; }
   .facts { gap: 12px 24px; }
 }
+
+.stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; max-width: 640px; }
+.stat { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; background: var(--surface); }
+.stat dt { font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+.stat dd { font-size: 28px; font-weight: 700; line-height: 1.2; margin-top: 2px; }
+@media (max-width: 480px) { .stats { grid-template-columns: minmax(0, 1fr); } }
