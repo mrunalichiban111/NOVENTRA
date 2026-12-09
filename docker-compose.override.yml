@@ -6,6 +6,10 @@ services:
   api:
     ports:
       - "127.0.0.1:8000:8000"
+    volumes:
+      - ./sites:/srv/sites:ro
+    environment:
+      SITES_ROOT: /srv/sites
 
   worker:
     volumes:

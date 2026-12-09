@@ -1,8 +1,9 @@
 """Configuration assertions for M4B site-volume isolation and safe defaults.
 
 Static checks of the repository's Compose files and Dockerfile (no Docker needed). They pin:
-only the worker mounts the generated sites read-write, Caddy mounts them read-only, the API and
-everything else not at all; /srv/sites belongs to the worker uid; deployment is off by default;
+only the worker mounts the generated sites read-write; Caddy and the API mount them read-only
+(the API only reads the live release for ZIP export); everything else not at all;
+/srv/sites belongs to the worker uid; deployment is off by default;
 the production Caddyfile is not turned into a wildcard/on-demand config by accident.
 """
 
@@ -34,8 +35,32 @@ def test_only_the_worker_mounts_sites_read_write(name: str) -> None:
     assert len(worker) == 1 and not worker[0].endswith(":ro")
     caddy = sites_mounts(services["caddy"])
     assert len(caddy) == 1 and caddy[0].endswith(":ro")
-    for other in set(services) - {"worker", "caddy"}:
+    # The API may read the live release (ZIP export) but only read-only; nobody else mounts it.
+    api = sites_mounts(services["api"])
+    assert len(api) == 1 and api[0].endswith(":ro"), "api may mount sites only read-only"
+    for other in set(services) - {"worker", "caddy", "api"}:
         assert sites_mounts(services[other]) == [], f"{other} must not mount {SITES}"
+    writable = [
+        n for n, svc in services.items() if any(not m.endswith(":ro") for m in sites_mounts(svc))
+    ]
+    assert writable == ["worker"]
+
+
+def test_production_api_reads_the_same_named_volume_read_only() -> None:
+    services = compose("docker-compose.yml")["services"]
+    assert "sites" in compose("docker-compose.yml")["volumes"]  # the existing named volume
+    assert sites_mounts(services["api"]) == ["sites:/srv/sites:ro"]
+    assert services["api"]["environment"]["SITES_ROOT"] == SITES
+    assert services["worker"]["environment"]["SITES_ROOT"] == SITES
+    # API, worker and Caddy all use the one named volume (same persistent release storage).
+    sources = {n: sites_mounts(services[n])[0].split(":")[0] for n in ("api", "worker", "caddy")}
+    assert sources == {"api": "sites", "worker": "sites", "caddy": "sites"}
+
+
+def test_local_override_keeps_api_bind_mount_read_only_with_sites_root() -> None:
+    api = compose("docker-compose.override.yml")["services"]["api"]
+    assert sites_mounts(api) == ["./sites:/srv/sites:ro"]
+    assert api["environment"]["SITES_ROOT"] == SITES
 
 
 def test_local_compose_file_adds_no_sites_mounts() -> None:
@@ -72,7 +97,7 @@ def test_deployment_is_off_by_default_and_secrets_have_no_defaults() -> None:
     assert env("api")["INTERNAL_TLS_ASK_TOKEN"] == "${INTERNAL_TLS_ASK_TOKEN:-}"
     assert "INTERNAL_TLS_ASK_TOKEN" not in env("worker")  # only the API checks it
     assert env("worker")["SITES_ROOT"] == SITES
-    assert "SITES_ROOT" not in env("api")  # the API never touches site files
+    assert env("api")["SITES_ROOT"] == SITES  # read-only access for ZIP export (see mount test)
 
 
 def test_production_caddyfile_is_unchanged_by_m4b() -> None:
