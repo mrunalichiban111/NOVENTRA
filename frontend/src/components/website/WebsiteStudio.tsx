@@ -4,8 +4,9 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, retryBusiness } from "@/lib/api";
 import { getNames } from "@/lib/names-api";
-import { getDeployments, getSite, requestDeploy, type Deployment, type Site } from "@/lib/sites-api";
+import { exportSiteZip, getDeployments, getSite, requestDeploy, type Deployment, type Site } from "@/lib/sites-api";
 import { deployView } from "@/lib/deploy-state";
+import { exportErrorText } from "@/lib/export-download";
 import { websiteMode } from "@/lib/stages";
 import { Notice, PageHeader } from "../Page";
 import ui from "../ui.module.css";
@@ -95,6 +96,8 @@ export default function WebsiteStudio() {
   // The deploy/retry button disappears once the business moves to DEPLOYING; park focus on the
   // Launch heading so keyboard and screen-reader users stay oriented.
   const launchRef = useRef<HTMLHeadingElement>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportMsg, setExportMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Site and deployment data follow the workspace's single poll: while DEPLOYING they refetch
   // whenever the provider's tick changes; otherwise only when the status changes. No timers here.
@@ -156,6 +159,29 @@ export default function WebsiteStudio() {
       setNotice({ tone: "error", title: "Retry was not accepted", text: e instanceof Error ? e.message : "Retry failed.", forStatus: status });
     } finally {
       setBusy(null);
+    }
+  }
+
+  async function exportZip(version: number) {
+    setExporting(true);
+    setExportMsg(null);
+    try {
+      const { blob, filename } = await exportSiteZip(id, version);
+      const href = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = href;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(href), 10_000);
+      setExportMsg({ ok: true, text: `Downloaded ${filename} (version ${version}, the live release).` });
+    } catch (e) {
+      const status = e instanceof ApiError ? e.status : null;
+      const code = e instanceof ApiError ? e.code : null;
+      setExportMsg({ ok: false, text: exportErrorText(status, code, e instanceof Error ? e.message : "Export failed.") });
+    } finally {
+      setExporting(false);
     }
   }
 
@@ -353,6 +379,30 @@ export default function WebsiteStudio() {
       <section className={styles.section} aria-labelledby="preview-h">
         <h2 id="preview-h" className={ui.h2}>Preview</h2>
         <SitePreview site={site} host={host} phase={view.phase} notEnabled={availability === "not_enabled"} />
+      </section>
+
+      <section className={styles.section} aria-labelledby="export-h">
+        <h2 id="export-h" className={ui.h2}>Export</h2>
+        <p className={ui.muted} style={{ maxWidth: 620 }}>
+          Download the website files of the live release as a ZIP, with a README, a record and a SHA-256 manifest.
+          The signup form only works on NOVENTRA-hosted sites; the README explains what other hosting needs.
+        </p>
+        <div className={ui.actions}>
+          <button
+            className={ui.button}
+            onClick={() => view.currentVersion !== null && exportZip(view.currentVersion)}
+            disabled={view.currentVersion === null || exporting}
+            aria-describedby={view.currentVersion === null ? "export-hint" : undefined}
+          >
+            {exporting ? "Preparing download…" : view.currentVersion !== null ? `Export Website ZIP (version ${view.currentVersion})` : "Export Website ZIP"}
+          </button>
+        </div>
+        {view.currentVersion === null && <p id="export-hint" className={ui.small + " " + ui.muted} style={{ marginTop: 8 }}>Available once a release is live.</p>}
+        {exportMsg && (
+          exportMsg.ok
+            ? <p className={ui.small} role="status" style={{ marginTop: 8 }}>{exportMsg.text}</p>
+            : <div className={ui.error} role="alert" style={{ marginTop: 8 }}>{exportMsg.text}</div>
+        )}
       </section>
 
       <WaitlistAnalytics id={id} />

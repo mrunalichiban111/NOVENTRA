@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --test src/lib/api-response.test.mjs src/lib/improve-labels.test.mjs src/lib/deploy-state.test.mjs src/lib/waitlist-stats.test.mjs"
+    "test": "node --test src/lib/api-response.test.mjs src/lib/improve-labels.test.mjs src/lib/deploy-state.test.mjs src/lib/waitlist-stats.test.mjs src/lib/export-download.test.mjs"
   },
   "dependencies": {
     "next": "16.4.6",

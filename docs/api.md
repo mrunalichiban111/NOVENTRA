@@ -107,7 +107,7 @@ DOMAIN_PENDING is a pause stage until a deploy request: `next_stage` is `null`.
 - Access: the unguessable business UUID is the only capability, like every other business
   route. There is no founder login, so this is NOT authenticated founder-only access.
 
-## Site deployment (M4B: FR-SITE-1..6)
+## Site deployment (M4B: FR-SITE-1..6; export: FR-PR-12)
 
 Architecture, verification levels and configuration: `docs/deploy.md`. Errors use
 `{"detail": {"code": "...", "message": "..."}}`.
@@ -129,6 +129,37 @@ Architecture, verification levels and configuration: `docs/deploy.md`. Errors us
   generation_attempt, error, deployed_at`). No content or artifacts are returned.
 - `GET /api/businesses/{id}/deployments`: deployment history, one entry per attempt
   (`version, attempt, status, verification_level, publicly_reachable, error, checks[]`).
+- `GET /api/businesses/{id}/site/export.zip[?version=N]` (FR-PR-12): downloads the **live**
+  release as a static ZIP. Rate limited per IP and to 5 exports per hour per business.
+  - `version` (optional, integer >= 1): the release the caller believes is live. If it is not
+    the live version the request fails with `409 release_mismatch`. The workspace always sends
+    the version it is showing.
+  - `200`: `Content-Type: application/zip`, `Content-Disposition: attachment;
+    filename="<host label>-v<N>.zip"`, `Content-Length`, `Cache-Control: no-store`,
+    `X-Content-Type-Options: nosniff`.
+  - Errors (`{"detail": {"code", "message"}}`): `404 not_found`; `409 no_release` (nothing
+    deployed); `409 release_mismatch` (live version differs from `?version`, from the release
+    on disk, or the release fails its integrity check); `409 release_unavailable` (the release
+    has unsafe or unexpected entries, or is missing); `413 export_too_large` (archive over
+    5 MB; never a partial file); `429 export_rate_limited` (per business; a per-IP 429 has a
+    plain-text `detail`); `503 export_unavailable` (provider is not `local`, or the release
+    store cannot be read).
+  - Release selection: the `deployed` site version (same rule as `GET /site`), cross-checked
+    with the release store's active version; a disagreement is a 409, never a fallback to
+    another version. Newer drafts and rolled-back versions are never exported.
+  - Contents: only files with an allowed extension (`.html .css .js .png .jpg .jpeg .gif .webp
+    .avif .woff .woff2 .ttf .otf .txt .ico .svg .webmanifest`), byte-for-byte unchanged, plus
+    `README.md`, `NOVENTRA-WEBSITE-RECORD.txt` (project, host, version, UTC time, manifest
+    checksum, not a legal certificate) and `NOVENTRA-MANIFEST.sha256` (SHA-256 of exactly the
+    exported website files; verify with `sha256sum -c` or `shasum -a 256 -c`). The internal
+    `manifest.json` and hidden files are never exported.
+  - **Waitlist limitation:** the form and its CSP are not rewritten. The form posts to
+    `/api/public/waitlist` on whichever domain serves the page, and the thank-you redirect uses
+    the same path. Both exist only on NOVENTRA-hosted sites. On unrelated hosting the form does
+    not work unless a reverse proxy forwards that path to NOVENTRA (keeping the original
+    NOVENTRA hostname) or the form is replaced. The exported site is not fully independent.
+  - Access: the business UUID is the only capability, like every other business route; this
+    is NOT authenticated founder-only access.
 
 LIVE is a pause stage until M5. Simulated or local verification is labelled as such and is
 never reported as publicly reachable.

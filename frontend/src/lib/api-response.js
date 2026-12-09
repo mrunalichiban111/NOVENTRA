@@ -1,4 +1,5 @@
 export class ApiError extends Error {
+  /** @param {string} message @param {number} status @param {string | null} [code] */
   constructor(message, status, code = null) {
     super(message);
     this.status = status;
